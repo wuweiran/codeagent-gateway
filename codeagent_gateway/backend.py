@@ -111,8 +111,8 @@ class Backend:
 
     def model_list(self):
         catalog = self.discover()['data']
-        names = dict.fromkeys(row['id'] for row in catalog)
-        return [{'id': name, 'object': 'model', 'created': 0, 'owned_by': 'codeagent-gateway'} for name in names]
+        rows = {row['id']: row for row in catalog}
+        return [dict(row, object='model', created=0, owned_by='codeagent-gateway') for row in rows.values()]
 
     def discover(self):
         result = self.w3.models()

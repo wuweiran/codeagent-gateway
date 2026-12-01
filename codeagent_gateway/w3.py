@@ -228,7 +228,35 @@ class W3Session:
                 raise GatewayError('Unrecognized W3 model entry', 502, 'w3_error')
             model = row if isinstance(row, str) else next((row[k] for k in ('modelId', 'model', 'name', 'id') if row.get(k)), None)
             if isinstance(model, str) and model.strip():
-                result.append({'id': model})
+                item = {'id': model}
+                if isinstance(row, dict):
+                    custom = row.get('customConfig', {})
+                    if isinstance(custom, str):
+                        try:
+                            custom = json.loads(custom)
+                        except ValueError:
+                            custom = {}
+                    if not isinstance(custom, dict):
+                        custom = {}
+                    for target, keys in (('context_window', ('contextWindow', 'context_window', 'context_length')),
+                                         ('max_input_tokens', ('maxInputTokens', 'max_input_tokens')),
+                                         ('max_output_tokens', ('maxOutputTokens', 'max_output_tokens', 'maxTokens'))):
+                        for source in (row, custom):
+                            for key in keys:
+                                value = source.get(key)
+                                if isinstance(value, str) and value.isdecimal():
+                                    value = int(value)
+                                if type(value) is int and value > 0:
+                                    item[target] = value
+                                    break
+                            if target in item:
+                                break
+                    if 'context_window' in item:
+                        item['contextWindow'] = item['context_window']
+                    for key in ('vision', 'modalities'):
+                        if key in row and isinstance(row[key], (str, bool, list, dict)):
+                            item[key] = row[key]
+                result.append(item)
         if rows and not result:
             raise GatewayError('Model catalog contains no valid IDs', 502, 'w3_error')
         return {'data': result}

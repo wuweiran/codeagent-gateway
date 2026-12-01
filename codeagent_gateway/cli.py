@@ -82,13 +82,24 @@ def main(argv=None):
                 catalog = backend.discover()['data']
             if not catalog:
                 raise GatewayError('No models available for this account; check CodeAgent permissions')
-            print(f'{len(catalog)} models available. Select a model in your client.')
+            print(f'{len(catalog)} models available (exact IDs):')
+            for model in catalog:
+                limits = ', '.join(f'{key}={model[key]}' for key in ('context_window', 'max_input_tokens', 'max_output_tokens') if key in model)
+                print(f'  {model["id"]}  [{limits or "token limits not reported by upstream"}]')
             port, concurrency = config.get('port', 8787), config.get('max_concurrent', 3)
             if type(port) is not int or not 1024 <= port <= 65535 or type(concurrency) is not int or not 1 <= concurrency <= 32:
                 raise GatewayError('port must be 1024..65535 and max_concurrent 1..32')
             with make_server(backend, config['gateway_key'], port, concurrency) as server:
-                print(f'Listening on http://127.0.0.1:{server.server_port}', flush=True)
-                print('OpenAI/Codex base URL: /v1; Anthropic base URL: server root. Ctrl+C stops the server.', flush=True)
+                base = f'http://127.0.0.1:{server.server_port}'
+                print(f'VS Code / Chat Completions base URL: {base}/v1')
+                print(f'Codex / Responses base URL: {base}/v1')
+                print(f'Claude Code / Messages base URL: {base}')
+                print(f'Chat Completions endpoint: {base}/v1/chat/completions')
+                print(f'Responses endpoint: {base}/v1/responses')
+                print(f'Messages endpoint: {base}/v1/messages')
+                print(f'Model list: {base}/v1/models')
+                print(f'API key: use gateway_key in {args.config.resolve()} (not an arbitrary value).')
+                print('Messages/Responses client compatibility is still experimental. Ctrl+C stops the server.', flush=True)
                 server.serve_forever()
         return 0
     except KeyboardInterrupt:
