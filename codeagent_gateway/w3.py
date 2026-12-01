@@ -1,0 +1,174 @@
+"""W3 browser OAuth flow inferred from Provider 0.1.9. Requires intranet validation."""
+import base64
+import ctypes
+import json
+import math
+import os
+import threading
+import time
+import uuid
+import webbrowser
+from ctypes import wintypes
+from urllib.parse import urlencode, urlsplit
+
+from .errors import GatewayError, require
+
+
+def business_data(payload):
+    if not isinstance(payload, dict):
+        raise GatewayError('Unrecognized W3 response', 502, 'w3_error')
+    code = str(payload.get('code', payload.get('statusCode', ''))).upper()
+    if payload.get('success') is False or payload.get('error') or code in ('ERROR', 'FAIL', 'FAILED', 'UNAUTHORIZED', 'FORBIDDEN') or (code.isdigit() and 400 <= int(code) <= 599):
+        raise GatewayError('W3 rejected the request; check account and service permissions', 502, 'w3_error')
+    return payload.get('data', payload)
+
+
+def protect(data, decrypt=False):
+    """Current Windows user's DPAPI; no optional keyring dependency."""
+    class Blob(ctypes.Structure):
+        _fields_ = [('size', wintypes.DWORD), ('data', ctypes.POINTER(ctypes.c_ubyte))]
+    buffer = ctypes.create_string_buffer(data)
+    incoming = Blob(len(data), ctypes.cast(buffer, ctypes.POINTER(ctypes.c_ubyte)))
+    outgoing = Blob()
+    api = ctypes.windll.crypt32.CryptUnprotectData if decrypt else ctypes.windll.crypt32.CryptProtectData
+    if not api(ctypes.byref(incoming), None, None, None, None, 1, ctypes.byref(outgoing)):
+        raise GatewayError('Windows credential protection failed', 500, 'credential_store_error')
+    try:
+        return ctypes.string_at(outgoing.data, outgoing.size)
+    finally:
+        ctypes.windll.kernel32.LocalFree(ctypes.cast(outgoing.data, ctypes.c_void_p))
+
+
+def save_session(path, value):
+    data = json.dumps(value).encode()
+    envelope = {'storage': 'dpapi' if os.name == 'nt' else 'file', 'data':
+                base64.b64encode(protect(data) if os.name == 'nt' else data).decode()}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
+    try:
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            json.dump(envelope, stream)
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def load_session(path):
+    if not path.exists():
+        raise GatewayError('Run codeagent-gateway login first', 503, 'login_required')
+    try:
+        envelope = json.loads(path.read_text(encoding='utf-8'))
+        data = base64.b64decode(envelope['data'], validate=True)
+        if envelope['storage'] == 'dpapi':
+            if os.name != 'nt':
+                raise ValueError()
+            data = protect(data, decrypt=True)
+        elif envelope['storage'] != 'file':
+            raise ValueError()
+        return json.loads(data)
+    except (ValueError, KeyError, OSError):
+        raise GatewayError('Cannot load saved session; log in again on this computer', 503, 'login_required') from None
+
+
+class W3Session:
+    def __init__(self, config, path, transport):
+        self.config, self.path, self.transport = config, path, transport
+        self.lock = threading.Lock()
+        for key in ('api_base', 'auth_base', 'inference_base'):
+            parsed = urlsplit(config.get(key, ''))
+            require(parsed.scheme == 'https' and parsed.hostname and not parsed.query and not parsed.fragment,
+                    f'w3.{key} must be an HTTPS base URL without query parameters')
+        require(config.get('region') and config['region'] != 'auto', 'Select an explicit W3 region; auto detection is not implemented')
+        self.session = None
+
+    def token(self, payload, account):
+        data = business_data(payload)
+        require(isinstance(data, dict) and isinstance(data.get('access_token'), str) and data['access_token'], 'W3 did not return an access token')
+        returned = data.get('userAccount') or data.get('account') or account
+        require(isinstance(returned, str) and returned.casefold() == account.casefold(), 'W3 returned a different account')
+        expires = data.get('expires') or data.get('expires_at')
+        if expires is None:
+            expires = time.time() + float(data.get('expires_in') or 3 * 86400)
+        expires = float(expires)
+        require(math.isfinite(expires), 'Invalid token expiration')
+        if expires > 100_000_000_000:
+            expires /= 1000
+        return {'account': account, 'access_token': data['access_token'], 'refresh_token': data.get('refresh_token', ''), 'expires': expires}
+
+    def login(self, account, announce=print):
+        require(isinstance(account, str) and account.strip(), 'Account is required')
+        account = account.strip()
+        cfg = self.config
+        code = uuid.uuid4().hex
+        # Standard query delimiters; the supplied ZIP omits these, requiring intranet confirmation.
+        callback = cfg['api_base'].rstrip('/') + '/oauth/callback?' + urlencode({'client_code': code})
+        authorize = cfg['auth_base'].rstrip('/') + '/oauth2/authorize?' + urlencode({
+            'client_id': cfg['client_id'], 'redirect_uri': callback, 'scope': cfg['scope'],
+            'response_type': 'code', 'scope_resource': cfg['scope_resource']})
+        announce('Complete W3 login and MFA in your browser. Press Ctrl+C to cancel.')
+        if not webbrowser.open(authorize):
+            announce('Open this authorization URL in your browser: ' + authorize)
+        deadline = time.monotonic() + 300
+        while time.monotonic() < deadline:
+            try:
+                payload = self.transport.json(cfg['api_base'].rstrip('/') + '/oauth/getToken',
+                    {'clientCode': code, 'redirectUri': callback}, {'x-agent-user-account': account}, timeout=10)
+            except GatewayError as error:
+                if error.status not in (401, 403, 404, 429, 502):
+                    raise
+                time.sleep(1)
+                continue
+            data = payload.get('data', payload) if isinstance(payload, dict) else None
+            if isinstance(data, dict) and data.get('access_token'):
+                session = self.token(payload, account)
+                detail = business_data(self.transport.json(cfg['api_base'].rstrip('/') + '/auth/internal/getUserDetail', {},
+                    {'x-auth-token': session['access_token'], 'x-agent-user-account': account}))
+                require(isinstance(detail, dict) and ('departmentPath' in detail or detail.get('userAccount') or detail.get('account')),
+                        'W3 user details could not be verified')
+                returned = detail.get('userAccount') or detail.get('account')
+                require(not returned or isinstance(returned, str) and returned.casefold() == account.casefold(), 'W3 user details belong to a different account')
+                session['department'] = cfg.get('department') or detail.get('departmentPath', '')
+                save_session(self.path, session)
+                self.session = session
+                return
+            time.sleep(1)
+        raise GatewayError('W3 browser login timed out; confirm authorization and retry', 504, 'login_timeout')
+
+    def access(self):
+        with self.lock:
+            session = self.session or load_session(self.path)
+            if session['expires'] <= time.time() + 300:
+                if not session.get('refresh_token'):
+                    raise GatewayError('Session expired; run login again', 401, 'login_required')
+                payload = self.transport.json(self.config['api_base'].rstrip('/') + '/oauth/refreshToken', {},
+                    {'x-refresh-token': session['refresh_token'], 'x-agent-user-account': session['account']})
+                updated = self.token(payload, session['account'])
+                updated['refresh_token'] = updated.get('refresh_token') or session['refresh_token']
+                updated['department'] = session.get('department', '')
+                save_session(self.path, updated)
+                session = updated
+            self.session = session
+            return dict(session)
+
+    def headers(self):
+        session = self.access()
+        version = self.config.get('client_version', '1.2615.01')
+        return {'x-auth-token': session['access_token'], 'x-agent-user-account': session['account'],
+                'department': session.get('department', ''), 'x-agent-user-department': session.get('department', ''),
+                'Agent-Type': 'AgentCenter', 'area': self.config['region'], 'plugin-version': 'cli-' + version,
+                'x-agent-client-version': version, 'app-id': self.config['client_id'],
+                'x-innercc-request-kind': 'chat', 'x-error-propagation': 'true', 'X-Language': 'en-us'}
+
+    def models(self):
+        data = self.transport.json(self.config['api_base'].rstrip('/') + '/chat/models?checkUserPermission=TRUE', headers=self.headers())
+        rows = business_data(data) if isinstance(data, dict) else data
+        if isinstance(rows, dict):
+            rows = rows.get('models', rows.get('list'))
+        require(isinstance(rows, list), 'Unrecognized W3 model catalog')
+        result = []
+        for row in rows:
+            model = row if isinstance(row, str) else next((row[k] for k in ('modelId', 'model', 'name', 'id') if row.get(k)), None)
+            if model:
+                result.append({'id': model})
+        return {'data': result}
