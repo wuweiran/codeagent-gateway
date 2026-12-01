@@ -105,6 +105,8 @@ class W3Session:
         require(isinstance(account, str) and account.strip(), 'Account is required')
         account = account.strip()
         cfg = self.config
+        if hasattr(self.transport, 'cookies'):
+            self.transport.cookies.clear()
         code = uuid.uuid4().hex
         # Standard query delimiters; the supplied ZIP omits these, requiring intranet confirmation.
         callback = cfg['api_base'].rstrip('/') + '/oauth/callback?' + urlencode({'client_code': code})
@@ -114,21 +116,30 @@ class W3Session:
         announce('Complete W3 login and MFA in your browser. Press Ctrl+C to cancel.')
         if not webbrowser.open(authorize):
             announce('Open this authorization URL in your browser: ' + authorize)
+        announce('W3 [token]: waiting for browser authorization callback...')
         deadline = time.monotonic() + 300
         while time.monotonic() < deadline:
             try:
                 payload = self.transport.json(cfg['api_base'].rstrip('/') + '/oauth/getToken',
                     {'clientCode': code, 'redirectUri': callback}, {'x-agent-user-account': account}, timeout=10)
             except GatewayError as error:
-                if error.status not in (401, 403, 404, 429, 502):
-                    raise
+                if error.status not in (401, 403, 404, 425, 429, 500, 502, 503, 504):
+                    raise GatewayError(f'W3 [token] POST /oauth/getToken failed: HTTP {error.status}. '
+                                       'Browser approval is separate from token retrieval; confirm the entered W3 account matches the browser account.',
+                                       error.status, 'w3_token_error') from None
                 time.sleep(1)
                 continue
             data = payload.get('data', payload) if isinstance(payload, dict) else None
             if isinstance(data, dict) and data.get('access_token'):
                 session = self.token(payload, account)
-                detail = business_data(self.transport.json(cfg['api_base'].rstrip('/') + '/auth/internal/getUserDetail', {},
-                    {'x-auth-token': session['access_token'], 'x-agent-user-account': account}))
+                announce('W3 [verify]: token received; verifying account...')
+                try:
+                    detail = business_data(self.transport.json(cfg['api_base'].rstrip('/') + '/auth/internal/getUserDetail', {},
+                        {'x-auth-token': session['access_token'], 'x-agent-user-account': account}, timeout=15))
+                except GatewayError as error:
+                    raise GatewayError(f'W3 [verify] POST /auth/internal/getUserDetail failed: HTTP {error.status} '
+                                       f'({error.code}). Token received, but account verification did not succeed.',
+                                       error.status, 'w3_verify_error') from None
                 require(isinstance(detail, dict) and ('departmentPath' in detail or detail.get('userAccount') or detail.get('account')),
                         'W3 user details could not be verified')
                 returned = detail.get('userAccount') or detail.get('account')

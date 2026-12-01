@@ -1,5 +1,6 @@
 """Outbound HTTP and the built-in CodeAgent service."""
 import json
+import http.cookiejar
 import ssl
 import urllib.error
 import urllib.request
@@ -19,7 +20,8 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 class Transport:
     def __init__(self, config):
         context = ssl.create_default_context(cafile=config.get('ca_file'))
-        handlers = [NoRedirect(), urllib.request.HTTPSHandler(context=context)]
+        self.cookies = http.cookiejar.CookieJar()
+        handlers = [NoRedirect(), urllib.request.HTTPCookieProcessor(self.cookies), urllib.request.HTTPSHandler(context=context)]
         if not config.get('environment_proxy', False):
             handlers.append(urllib.request.ProxyHandler({}))
         self.opener = urllib.request.build_opener(*handlers)

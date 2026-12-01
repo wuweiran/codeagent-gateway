@@ -31,6 +31,12 @@ class Upstream(BaseHTTPRequestHandler):
     def do_POST(self):
         self.server.body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         self.send_response(self.server.status)
+        if self.server.cookie_test:
+            if self.server.cookie_seen is None:
+                self.server.cookie_seen = ''
+                self.send_header('Set-Cookie', 'handoff=fixture; Path=/; HttpOnly')
+            else:
+                self.server.cookie_seen = self.headers.get('Cookie', '')
         if self.server.status == 429:
             self.send_header('Retry-After', '7')
         self.send_header('Content-Type', self.server.content_type)
@@ -83,6 +89,8 @@ class ChatHTTPTests(unittest.TestCase):
         self.up.done = True
         self.up.gate = None
         self.up.status = 200
+        self.up.cookie_test = False
+        self.up.cookie_seen = None
         self.up.content_type = 'application/json'
         self.up.payload = {'id': 'chatcmpl-original', 'object': 'chat.completion', 'created': 123, 'model': 'real',
             'choices': [{'index': 0, 'message': {'role': 'assistant', 'content': None, 'refusal': 'No',
@@ -265,6 +273,13 @@ class ChatHTTPTests(unittest.TestCase):
             self.assertEqual(error.code, 429)
             self.assertEqual(error.headers['Retry-After'], '7')
             self.assertNotIn('SECRET', error.read().decode())
+
+    def test_upstream_cookies_retained_inside_transport(self):
+        self.up.cookie_test = True
+        self.backend.transport.cookies.clear()
+        self.call()
+        self.call()
+        self.assertIn('handoff=fixture', self.up.cookie_seen)
 
     def test_invalid_parameters_explicit_error(self):
         for params in ({'n': 0}, {'max_tokens': 3, 'max_completion_tokens': 4}, {'store': True}, {'stream_options': {'include_usage': True}}):

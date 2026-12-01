@@ -110,3 +110,5 @@ W3 登录沿用 Provider 的授权、轮询、用户验证和刷新端点；构�
 依次验证普通聊天、流式长回答、读取文件工具调用和结果回传，再按模型能力测试图片、推理、JSON schema。若出错，记录客户端版本、模型 ID、HTTP 状态和错误类别；不要发送密钥或业务文件内容。Codex / Claude Code 的 Responses / Messages 兼容性留待后续专门验收。
 
 协议参考：[创建 Chat Completion](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)、[流式事件](https://developers.openai.com/api/reference/resources/chat/subresources/completions/streaming-events)。
+
+登录诊断：`W3 [token]` 表示等待/领取浏览器授权令牌，`W3 [verify]` 表示已领到令牌、正在验证账号。浏览器显示授权成功不等于 CLI 已取得并验证令牌；HTTP 400 会显示失败端点，不盲目重试。登录接口 Cookie 只保存在进程内，不读取浏览器 Cookie。此修复补齐原 Provider 的 Cookie 处理，是否解决特定内网登录失败仍需实测。

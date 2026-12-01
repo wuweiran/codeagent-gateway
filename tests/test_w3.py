@@ -143,6 +143,27 @@ class W3Tests(unittest.TestCase):
         session = W3Session(self.cfg, self.path, FakeTransport([]))
         self.assertEqual(session.inference_base(), self.cfg['inference_base'])
 
+    def test_token_http_400_reports_stage_without_retry(self):
+        transport = FakeTransport([GatewayError('SECRET', 400, 'upstream_error')])
+        with patch('codeagent_gateway.w3.webbrowser.open', return_value=True):
+            with self.assertRaises(GatewayError) as caught:
+                W3Session(self.cfg, self.path, transport).login('user', announce=lambda _: None)
+        self.assertEqual(caught.exception.code, 'w3_token_error')
+        self.assertIn('/oauth/getToken', str(caught.exception))
+        self.assertNotIn('SECRET', str(caught.exception))
+        self.assertEqual(len(transport.calls), 1)
+        self.assertFalse(self.path.exists())
+
+    def test_verification_http_400_reports_token_already_received(self):
+        transport = FakeTransport([{'data': {'access_token': 'test'}}, GatewayError('SECRET', 400)])
+        with patch('codeagent_gateway.w3.webbrowser.open', return_value=True):
+            with self.assertRaises(GatewayError) as caught:
+                W3Session(self.cfg, self.path, transport).login('user', announce=lambda _: None)
+        self.assertEqual(caught.exception.code, 'w3_verify_error')
+        self.assertIn('/auth/internal/getUserDetail', str(caught.exception))
+        self.assertNotIn('SECRET', str(caught.exception))
+        self.assertFalse(self.path.exists())
+
     def test_expiry_milliseconds(self):
         session = W3Session(self.cfg, self.path, FakeTransport([]))
         self.assertEqual(session.token({'access_token': 't', 'expires': 1900000000000}, 'user')['expires'], 1900000000)
