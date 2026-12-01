@@ -7,6 +7,7 @@ import urllib.request
 from urllib.parse import urlsplit
 
 from .errors import GatewayError, require
+from .diagnostics import token_error_summary
 from .streaming import read_events
 from .defaults import w3_config
 from .w3 import W3Session
@@ -40,10 +41,19 @@ class Transport:
             status = error.code
             retry = error.headers.get('Retry-After', '')
             retry_headers = {'Retry-After': retry} if retry.isascii() and retry.isdecimal() and len(retry) <= 6 else {}
+            diagnostic = None
+            if parsed.path.endswith('/oauth/getToken'):
+                try:
+                    raw = error.read(65537)
+                    diagnostic = token_error_summary(raw, body, headers) if len(raw) <= 65536 else 'Error response too large (body omitted).'
+                except (OSError, ValueError):
+                    diagnostic = 'Could not read token endpoint error details.'
             error.close()
             # Do not expose raw upstream error bodies: they may contain tokens/prompts.
-            raise GatewayError(f'Upstream HTTP {status}; check model, credentials and service permissions',
-                               status if 400 <= status <= 599 else 502, 'upstream_error', headers=retry_headers) from None
+            failure = GatewayError(f'Upstream HTTP {status}; check model, credentials and service permissions',
+                                   status if 400 <= status <= 599 else 502, 'upstream_error', headers=retry_headers)
+            failure.diagnostic = diagnostic
+            raise failure from None
         except (OSError, urllib.error.URLError):
             raise GatewayError('Cannot reach upstream or request timed out; check network, proxy and CA configuration',
                                502, 'upstream_connection_error') from None

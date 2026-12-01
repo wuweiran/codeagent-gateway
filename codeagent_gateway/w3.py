@@ -125,7 +125,7 @@ class W3Session:
             except GatewayError as error:
                 if error.status not in (401, 403, 404, 425, 429, 500, 502, 503, 504):
                     raise GatewayError(f'W3 [token] POST /oauth/getToken failed: HTTP {error.status}. '
-                                       'Browser approval is separate from token retrieval; confirm the entered W3 account matches the browser account.',
+                                       'Server detail: ' + (getattr(error, 'diagnostic', None) or 'unavailable; no server error description was returned.'),
                                        error.status, 'w3_token_error') from None
                 time.sleep(1)
                 continue
