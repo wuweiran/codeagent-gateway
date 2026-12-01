@@ -53,7 +53,7 @@ class W3Tests(unittest.TestCase):
         query = parse_qs(urlsplit(browser.call_args.args[0]).query)
         callback = query['redirect_uri'][0]
         self.assertIn('client_code', parse_qs(urlsplit(callback).query))
-        self.assertEqual(transport.calls[0][1]['redirectUri'], callback)
+        self.assertEqual(transport.calls[0][1]['redirectUrl'], callback)
         self.assertTrue(transport.calls[1][0].endswith('/auth/internal/getUserDetail'))
         self.assertEqual(load_session(self.path)['department'], 'dept')
         self.assertEqual(session.headers()['x-auth-token'], 'test')

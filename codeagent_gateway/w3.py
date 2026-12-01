@@ -121,7 +121,7 @@ class W3Session:
         while time.monotonic() < deadline:
             try:
                 payload = self.transport.json(cfg['api_base'].rstrip('/') + '/oauth/getToken',
-                    {'clientCode': code, 'redirectUri': callback}, {'x-agent-user-account': account}, timeout=10)
+                    {'clientCode': code, 'redirectUrl': callback}, {'x-agent-user-account': account}, timeout=10)
             except GatewayError as error:
                 if error.status not in (401, 403, 404, 425, 429, 500, 502, 503, 504):
                     raise GatewayError(f'W3 [token] POST /oauth/getToken failed: HTTP {error.status}. '
