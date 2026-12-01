@@ -6,7 +6,6 @@ import time
 import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
-import zipfile
 from concurrent.futures import ThreadPoolExecutor
 
 from codeagent_gateway.cli import initialize
@@ -79,21 +78,20 @@ class W3Tests(unittest.TestCase):
         transport = FakeTransport([{'data': [{'modelId': 'actual-id', 'name': 'Display name'}]}])
         self.assertEqual(W3Session(self.cfg, self.path, transport).models(), {'data': [{'id': 'actual-id'}]})
 
-    def test_init_reads_zip_without_executing_code(self):
-        config = dict(authBaseUrl='https://auth.example', apiBase='https://api.example',
-                      inferenceHosts={'yellow': 'https://model.example'}, oauthClientId='client',
-                      oauthScope='scope', oauthScopeResource='resource')
-        archive = self.path.parent / 'provider.zip'
-        with zipfile.ZipFile(archive, 'w') as file:
-            file.writestr('provider/config.json', json.dumps(config))
-            file.writestr('provider/scripts/provider.py', 'raise RuntimeError("must not run")')
+    def test_init_without_zip_and_no_overwrite(self):
+        from codeagent_gateway.defaults import w3_config
         path = self.path.parent / 'gateway.json'
-        result = initialize(path, archive, 'yellow')
-        self.assertEqual(result['w3']['inference_base'], 'https://model.example')
+        result = initialize(path, 'yellow')
+        resolved = w3_config(result)
+        self.assertTrue(resolved['inference_base'].startswith('https://'))
+        self.assertEqual(resolved['region'], 'yellow')
+        self.assertNotIn('backend', result)
         self.assertEqual(result['models'], {})
         with self.assertRaises(FileExistsError):
-            initialize(path)
+            initialize(path, 'green')
         self.assertEqual(json.loads(path.read_text()), result)
+        with self.assertRaises(GatewayError):
+            initialize(self.path.parent / 'invalid.json', 'auto')
 
     def test_expiry_milliseconds(self):
         session = W3Session(self.cfg, self.path, FakeTransport([]))

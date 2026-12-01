@@ -1,6 +1,5 @@
 import io
 import json
-import os
 from pathlib import Path
 import tempfile
 import threading
@@ -8,7 +7,6 @@ import unittest
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from unittest.mock import patch
 
 from codeagent_gateway.backend import Backend
 from codeagent_gateway.errors import GatewayError
@@ -74,15 +72,20 @@ class GatewayTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.temp = tempfile.TemporaryDirectory()
-        cls.env = patch.dict(os.environ, {'TEST_UPSTREAM_KEY': 'fixture'})
-        cls.env.start()
         cls.upstream = ThreadingHTTPServer(('127.0.0.1', 0), Upstream)
         cls.upstream.calls = []
         cls.upstream.mode = 'text'
         cls.upthread = threading.Thread(target=cls.upstream.serve_forever, daemon=True)
         cls.upthread.start()
-        cls.backend = Backend({'base_url': f'http://127.0.0.1:{cls.upstream.server_port}/v1',
-                               'api_key_env': 'TEST_UPSTREAM_KEY', 'models': {'public': 'actual'}}, Path(cls.temp.name))
+        cls.backend = Backend({'region': 'yellow', 'models': {'public': 'actual'}}, Path(cls.temp.name))
+        cls.backend.w3.session = dict(account='fixture', access_token='fixture', expires=9999999999)
+        real_open = cls.backend.transport.open
+        def local_open(url, body=None, headers=None, timeout=None):
+            assert url.endswith('/api/v2/chat/completions')
+            assert headers['x-auth-token'] == 'fixture'
+            assert body['enable_thinking'] is False
+            return real_open(f'http://127.0.0.1:{cls.upstream.server_port}/api/v2/chat/completions', body, headers, timeout)
+        cls.backend.transport.open = local_open
         cls.gateway = make_server(cls.backend, KEY, port=0)
         cls.thread = threading.Thread(target=cls.gateway.serve_forever, daemon=True)
         cls.thread.start()
@@ -95,7 +98,6 @@ class GatewayTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(2)
-        cls.env.stop()
         cls.temp.cleanup()
 
     def setUp(self):

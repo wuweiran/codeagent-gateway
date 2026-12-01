@@ -1,7 +1,5 @@
 {
-  "backend": "openai",
-  "base_url": "https://your-service.example/v1",
-  "api_key_env": "CODEAGENT_UPSTREAM_KEY",
+  "region": "yellow",
   "gateway_key": "replace-with-a-local-key-at-least-16-characters",
   "port": 8787,
   "timeout": 120,

@@ -1,6 +1,5 @@
-"""Outbound HTTP and two small backend modes: OpenAI-compatible and W3."""
+"""Outbound HTTP and the built-in CodeAgent service."""
 import json
-import os
 import ssl
 import urllib.error
 import urllib.request
@@ -8,6 +7,8 @@ from urllib.parse import urlsplit
 
 from .errors import GatewayError, require
 from .streaming import read_events
+from .defaults import w3_config
+from .w3 import W3Session
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -58,44 +59,29 @@ class Backend:
     def __init__(self, config, config_dir):
         self.config = config
         self.transport = Transport(config)
-        self.w3 = None
-        if config.get('backend', 'openai') == 'w3':
-            from .w3 import W3Session
-            self.w3 = W3Session(config['w3'], config_dir / 'session.json', self.transport)
-        else:
-            require(config.get('backend', 'openai') == 'openai', 'backend must be openai or w3')
+        require(config.get('backend', 'w3') == 'w3', 'Only CodeAgent is supported; recreate legacy OpenAI configuration with init')
+        self.w3 = W3Session(w3_config(config), config_dir / 'session.json', self.transport)
         self.mapping = config.get('models', {})
         require(isinstance(self.mapping, dict) and all(isinstance(k, str) and isinstance(v, str) and k and v for k, v in self.mapping.items()),
                 'models must map public aliases to actual model IDs')
 
     def headers(self):
-        if self.w3:
-            return self.w3.headers()
-        name = self.config.get('api_key_env', 'CODEAGENT_UPSTREAM_KEY')
-        token = os.environ.get(name)
-        if not token:
-            raise GatewayError(f'Set the {name} environment variable before starting the gateway', 503, 'credentials_missing')
-        return {'Authorization': 'Bearer ' + token}
+        return self.w3.headers()
 
     def model_list(self):
         return [{'id': name, 'object': 'model', 'created': 0, 'owned_by': 'codeagent-gateway'} for name in self.mapping]
 
     def discover(self):
-        if self.w3:
-            return self.w3.models()
-        return self.transport.json(self.config['base_url'].rstrip('/') + '/models', headers=self.headers())
+        return self.w3.models()
 
     def open_completion(self, request):
         if request.model not in self.mapping:
             raise GatewayError('Unknown model alias; configure models or inspect /v1/models', 404, 'model_not_found')
         body = dict(request.body, model=self.mapping[request.model])
         body.setdefault('max_tokens', self.config.get('max_output_tokens', 4096))
-        if self.w3:
-            # The ZIP maps effort levels to an on/off flag. First release explicitly disables it.
-            body['enable_thinking'] = False
-            url = self.config['w3']['inference_base'].rstrip('/') + '/api/v2/chat/completions'
-        else:
-            url = self.config['base_url'].rstrip('/') + '/chat/completions'
+        # Thinking protocol support is deferred; the initial text/tool adapter disables it.
+        body['enable_thinking'] = False
+        url = self.w3.config['inference_base'].rstrip('/') + '/api/v2/chat/completions'
         response = self.transport.open(url, body, self.headers())
         return response
 
