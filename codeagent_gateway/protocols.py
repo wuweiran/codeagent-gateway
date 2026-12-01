@@ -37,7 +37,11 @@ def parse_request(protocol, raw):
     raw = copy.deepcopy(raw)
     model = raw.get('model')
     require(isinstance(model, str) and model.strip(), 'model is required')
-    require(type(raw.get('stream', False)) is bool, 'stream must be boolean')
+    require(type(raw.get('stream', False)) is bool or (protocol == 'chat' and raw.get('stream') is None), 'stream must be boolean')
+    if protocol == 'chat':
+        from .chat import validate_request
+        validate_request(raw)
+        return Request(protocol, model, raw, bool(raw.get('stream', False)))
     for key in ('previous_response_id', 'conversation', 'background'):
         require(not raw.get(key), f'{key} is unsupported; send complete history with each request')
     require(raw.get('store') is not True, 'Server-side storage is unsupported; use store:false')

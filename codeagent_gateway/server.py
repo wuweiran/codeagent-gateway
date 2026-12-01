@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 from .errors import GatewayError
 from .protocols import parse_request
 from .streaming import Output
+from .chat import is_stream, stream_chunks, read_completion, completion_chunks
 
 LOG = logging.getLogger('codeagent_gateway')
 ROUTES = {'/v1/chat/completions': 'chat', '/v1/messages': 'messages', '/v1/responses': 'responses'}
@@ -36,18 +37,20 @@ def make_server(backend, key, port=8787, max_concurrent=3):
             supplied = supplied[7:] if supplied.startswith('Bearer ') else self.headers.get('x-api-key', '')
             return hmac.compare_digest(supplied.encode(), key.encode())
 
-        def respond(self, status, data):
+        def respond(self, status, data, headers=None):
             raw = json.dumps(data, ensure_ascii=False).encode('utf-8')
             self.send_response(status)
             self.send_header('Content-Type', 'application/json; charset=utf-8')
             self.send_header('Content-Length', str(len(raw)))
+            for name, value in (headers or {}).items():
+                self.send_header(name, value)
             self.send_header('Connection', 'close')
             self.end_headers()
             self.close_connection = True
             self.wfile.write(raw)
 
         def failure(self, error):
-            self.respond(error.status, {'type': 'error', 'error': {'type': error.code, 'message': str(error)}})
+            self.respond(error.status, {'type': 'error', 'error': {'type': error.code, 'message': str(error), 'code': error.code, 'param': None}}, headers=error.headers)
 
         def do_GET(self):
             path = urlsplit(self.path).path
@@ -98,6 +101,34 @@ def make_server(backend, key, port=8787, max_concurrent=3):
                 if not acquired:
                     raise GatewayError('Gateway concurrency limit reached; retry later', 429, 'rate_limit_error')
                 response = backend.open_completion(request)
+                if protocol == 'chat':
+                    count = request.body.get('n') or 1
+                    if not request.stream:
+                        self.respond(200, read_completion(response, count))
+                        LOG.info('%s completed in %.2fs', path, time.monotonic() - started)
+                        return
+                    if is_stream(response):
+                        source = stream_chunks(response, count)
+                    else:
+                        full = read_completion(response, count)
+                        source = completion_chunks(full, (request.body.get('stream_options') or {}).get('include_usage', False))
+                    first = next(source, None)
+                    if first is None:
+                        raise GatewayError('Upstream returned an empty stream', 502, 'upstream_error')
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'text/event-stream')
+                    self.send_header('Cache-Control', 'no-cache')
+                    self.send_header('Connection', 'close')
+                    self.end_headers()
+                    self.close_connection = True
+                    streaming = True
+                    self.sse(None, first)
+                    for event in source:
+                        self.sse(None, event)
+                    self.wfile.write(b'data: [DONE]\n\n')
+                    self.wfile.flush()
+                    LOG.info('%s completed in %.2fs', path, time.monotonic() - started)
+                    return
                 source = backend.events(response)
                 first = next(source, None)
                 if first is None:
@@ -117,11 +148,7 @@ def make_server(backend, key, port=8787, max_concurrent=3):
                 for kind, event in output.events(chunks()):
                     if streaming:
                         self.sse(kind, event)
-                if streaming:
-                    if protocol == 'chat':
-                        self.wfile.write(b'data: [DONE]\n\n')
-                        self.wfile.flush()
-                else:
+                if not streaming:
                     self.respond(200, output.result)
                 LOG.info('%s completed in %.2fs', path, time.monotonic() - started)
             except (ConnectionError, TimeoutError):
@@ -131,7 +158,7 @@ def make_server(backend, key, port=8787, max_concurrent=3):
                 LOG.warning('%s failed: %s (HTTP %s)', path if protocol else 'unknown', error.code, error.status)
                 try:
                     if streaming:
-                        self.sse('error', {'type': 'error', 'error': {'type': error.code, 'message': str(error)}})
+                        self.sse(None if protocol == 'chat' else 'error', {'type': 'error', 'error': {'type': error.code, 'message': str(error), 'code': error.code, 'param': None}})
                     else:
                         self.failure(error)
                 except (ConnectionError, TimeoutError):

@@ -84,7 +84,8 @@ class GatewayTests(unittest.TestCase):
         def local_open(url, body=None, headers=None, timeout=None):
             assert url.endswith('/api/v2/chat/completions')
             assert headers['x-auth-token'] == 'fixture'
-            assert body['enable_thinking'] is False
+            if body.get('enable_thinking') is not None:
+                assert body['enable_thinking'] is False
             return real_open(f'http://127.0.0.1:{cls.upstream.server_port}/api/v2/chat/completions', body, headers, timeout)
         cls.backend.transport.open = local_open
         cls.gateway = make_server(cls.backend, KEY, port=0)
@@ -288,7 +289,7 @@ class ProtocolTests(unittest.TestCase):
 
     def test_request_does_not_mutate_history(self):
         body = {'model': 'x', 'messages': [{'role': 'developer', 'content': 'test'}]}
-        self.assertEqual(parse_request('chat', body).body['messages'][0]['role'], 'system')
+        self.assertEqual(parse_request('chat', body).body['messages'][0]['role'], 'developer')
         self.assertEqual(body['messages'][0]['role'], 'developer')
 
 

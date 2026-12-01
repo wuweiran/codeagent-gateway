@@ -36,10 +36,12 @@ class Transport:
             return self.opener.open(request, timeout=timeout or self.timeout)
         except urllib.error.HTTPError as error:
             status = error.code
+            retry = error.headers.get('Retry-After', '')
+            retry_headers = {'Retry-After': retry} if retry.isascii() and retry.isdecimal() and len(retry) <= 6 else {}
             error.close()
             # Do not expose raw upstream error bodies: they may contain tokens/prompts.
             raise GatewayError(f'Upstream HTTP {status}; check model, credentials and service permissions',
-                               status if status in (400, 401, 403, 404, 429) else 502, 'upstream_error') from None
+                               status if 400 <= status <= 599 else 502, 'upstream_error', headers=retry_headers) from None
         except (OSError, urllib.error.URLError):
             raise GatewayError('Cannot reach upstream or request timed out; check network, proxy and CA configuration',
                                502, 'upstream_connection_error') from None
@@ -89,9 +91,17 @@ class Backend:
                 raise GatewayError('Unknown model; refresh /v1/models or run models', 404, 'model_not_found')
             model = request.model
         body = dict(request.body, model=model)
-        body.setdefault('max_tokens', self.config.get('max_output_tokens', 4096))
-        # Thinking protocol support is deferred; the initial text/tool adapter disables it.
-        body['enable_thinking'] = False
+        if request.protocol != 'chat':
+            body.setdefault('max_tokens', self.config.get('max_output_tokens', 4096))
+            body['enable_thinking'] = False
+        else:
+            # CodeAgent exposes a boolean thinking switch, not graded effort (Provider 0.1.9).
+            if 'reasoning_effort' in body and 'enable_thinking' not in body:
+                effort = body['reasoning_effort']
+                if effort is not None:
+                    body['enable_thinking'] = str(effort).casefold() not in ('none', 'off', '')
+            if 'max_output_tokens' in self.config and not any(body.get(k) is not None for k in ('max_tokens', 'max_completion_tokens')):
+                body['max_tokens'] = self.config['max_output_tokens']
         url = self.w3.inference_base().rstrip('/') + '/api/v2/chat/completions'
         response = self.transport.open(url, body, self.headers())
         return response

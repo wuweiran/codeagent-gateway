@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "codeagent-gateway"
-version = "0.1.0"
+version = "0.1.1"
 description = "A small CLI gateway for CodeAgent model services"
 requires-python = ">=3.11"
 dependencies = []

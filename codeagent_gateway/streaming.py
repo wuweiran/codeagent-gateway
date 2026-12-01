@@ -10,8 +10,8 @@ def uid(prefix):
     return prefix + uuid.uuid4().hex
 
 
-def read_events(response):
-    if 'text/event-stream' not in response.headers.get('Content-Type', ''):
+def read_events(response, require_done=False):
+    if 'text/event-stream' not in response.headers.get('Content-Type', '').lower():
         data = response.read(8 * 1024 * 1024 + 1)
         if len(data) > 8 * 1024 * 1024:
             raise GatewayError('Upstream response too large', 502, 'upstream_error')
@@ -25,8 +25,11 @@ def read_events(response):
         if not raw:
             if lines:
                 value = '\n'.join(lines)
-                if value != '[DONE]':
-                    yield json.loads(value)
+                if value == '[DONE]':
+                    return
+                yield json.loads(value)
+            if require_done:
+                raise GatewayError('Upstream SSE ended without [DONE]', 502, 'incomplete_upstream_stream')
             return
         line = raw.decode('utf-8').rstrip('\r\n')
         if not line:

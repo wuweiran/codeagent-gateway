@@ -4,9 +4,9 @@
 
 ## 当前状态
 
-首个可联调版本：提供文本、流式响应、函数工具调用及工具结果回传。仅接入 CodeAgent，内置 W3 登录、模型目录与推理连接配置。
+Chat Completions 已改为独立的协议透传通道；Messages / Responses 仍为文本和工具调用适配器。仅接入 CodeAgent，内置 W3 登录、模型目录与推理连接配置。
 
-**本地模拟测试通过不代表公司内网或 Codex / Claude Code 已经验收。** W3 登录根据 Provider 0.1.9 源码独立实现，仍需在内网验证。当前为三种协议的文本/工具子集，不承诺完整客户端兼容。
+**本地模拟测试通过不代表公司内网或 Codex / Claude Code 已经验收。** W3 登录根据 Provider 0.1.9 源码独立实现，仍需在内网验证。Chat Completions 的请求/响应保真与上游模型能力是两回事；不把字段透传视为模型已支持该能力，也不承诺 Codex / Claude Code 已完整兼容。
 
 | API | 请求路径 | 客户端 base URL 通常填写 |
 | --- | --- | --- |
@@ -43,17 +43,39 @@ python -m codeagent_gateway serve
 
 可选安装方式为 `python -m pip install .`，之后可用 `codeagent-gateway` 代替 `python -m codeagent_gateway`。指定其他配置文件时，全局参数放在子命令前：`python -m codeagent_gateway --config C:\path\gateway.json serve`。
 
-## 能力和边界
+## Chat Completions 支持范围
 
-- 三种 API 都支持流式和非流式文本；工具参数收完整并验证为 JSON 对象后再返回。文本仍然逐段传输。
-- 支持 function tools、多工具调用历史和结果回传。Responses custom tools 通过 `{ "input": "..." }` 函数参数转换；不实现其 grammar 约束，不保证模型能够正确生成补丁。
-- Responses 当前无状态；每次发送完整历史，使用 `store:false`。不支持 `previous_response_id`、会话存储、后台任务、压缩端点或 WebSocket。
-- 暂不支持图片、thinking/reasoning 内容、Computer Use 和服务端内置工具。W3 推理请求关闭 `enable_thinking`；需要扩展推理的客户端配置尚不能直接使用。
-- 不支持 Messages token-counting 端点，也尚未验证 Claude Code 的额外请求、自动压缩和全部 beta 功能。
-- 尚未支持结构化输出保证；不能把标准协议子集等同于 OpenAI/Anthropic 原生模型能力。
-- 上游断流、无正常结束标记、未知工具、无效工具参数会显式报错。输出长度截断时不返回可能不完整的工具调用。
-- token 用量来自上游；上游不提供时返回 0，不代表实际免费或无消耗。停止序列命中信息尚未完整映射。
-- 客户端断开后，正在阻塞的上游读取可能持续到超时；暂未实现主动中止/心跳。`timeout` 是网络操作超时，不是任务总时限。
+本轮完善的是 **`POST /v1/chat/completions` 创建推理请求**。请求参数不再经过文本白名单筛选，返回字段也不再按最小文本结构重建。
+
+| 内容 | 网关行为 |
+| --- | --- |
+| 消息历史 | 保留 system/developer/user/assistant/tool/function 角色、name、空 content、tool_call_id、reasoning_content 等字段 |
+| 多模态 | 保留文本、图片 URL/base64、音频和文件内容块；网关不下载或转换附件 |
+| 工具 | tools/tool_choice/parallel_tool_calls、strict schema、旧 functions/function_call 及工具结果原样传递；流式 arguments 逐段返回 |
+| 生成参数 | temperature、top_p、stop、seed、penalties、logit_bias、max_tokens/max_completion_tokens、n 等保留，不再强制 n=1 |
+| 输出格式 | response_format 的 json_object/json_schema、strict、音频输出设置等传给上游；约束是否生效取决于上游 |
+| 推理 | 不再强制关闭 thinking；保留 reasoning_content 等响应字段。reasoning_effort 保留，同时参考原 Provider 补充 enable_thinking 开关；显式 enable_thinking 优先。布尔开关不能保证 high/medium/low 等级语义 |
+| 响应信息 | 保留原始 ID、时间、模型、多个 choices、拒绝信息、annotations、logprobs、usage 明细、system_fingerprint、service_tier 及扩展字段 |
+| 流式 | 保留各 choice 的 delta、工具参数片段、结束原因、usage chunk；支持 stream_options，检查各 choice 结束及 `[DONE]` |
+| 非流式 | 上游 JSON 响应直接返回；若上游忽略 stream:false 而返回 SSE，则聚合文本、推理、工具调用和 logprobs |
+| 异常 | HTTP 4xx/5xx 状态与数字 Retry-After 保留；错误正文脱敏。开始输出后发生错误会发错误数据帧，不补成功结束标记 |
+
+上游若忽略 `stream:true` 返回 JSON，网关会转为 SSE，但无法提前输出尚未收到的内容。正常 SSE 流中的未知扩展字段保留；SSE 聚合为 JSON 时，未知扩展字段的增量语义无法一概保证，需实测。
+
+网关不执行工具、不验证模型生成的每个工具参数是否满足 schema，也不替客户端决定是否执行工具。客户端必须等完整调用与结束状态后执行；`length` 截断、`content_filter` 和拒绝信息不会被伪装为正常文本完成。
+
+**边界：** 当前没有 Chat Completions 的存储/查询/修改/删除功能，`store:true` 明确拒绝；不提供文件上传、音频生成等独立 OpenAI 服务端端点。引用文件 ID 需要上游认识该 ID。请求体限制 8 MiB，Chat 响应限制 32 MiB，SSE 单行 1 MiB/事件 2 MiB；客户端请求暂不支持 Transfer-Encoding: chunked。上游不提供 usage 时不伪造 token 计数。不保证内部模型支持图片、音频、结构化输出、多个候选或全部参数；不支持时由上游报错，不静默删除参数或降级。
+
+## Messages / Responses 当前边界
+
+这两种接口本轮不扩展能力：仍为文本/函数工具子集，工具参数收齐并验证为 JSON 对象后返回，W3 推理关闭 thinking。
+
+- Responses custom tools 通过 `{ "input": "..." }` 函数参数转换，不实现 grammar 约束。
+- Responses 无状态；发送完整历史，使用 `store:false`。不支持 previous_response_id、后台任务、压缩端点或 WebSocket。
+- 暂不支持图片、扩展推理内容、Computer Use、服务端内置工具或 Messages token-counting；客户端自动压缩及 beta 功能未验收。
+- 上游未提供用量时，这两个适配器仍返回 0；不代表实际无消耗。
+
+三个接口均未实现上游主动中止/心跳；客户端断开后，阻塞中的读取可能持续到超时。`timeout` 是网络操作超时，不是任务总时限。
 
 ## 配置与诊断
 
@@ -63,7 +85,7 @@ python -m codeagent_gateway serve
 - `GET /v1/models`：查询上游并返回真实模型，需要网关密钥。
 - `models` 命令：真正查询上游目录；目录成功不代表推理权限也成功。
 - `max_concurrent` 默认 3，超限返回 429；不假定上游账号一定有 3 并发权限。
-- `max_output_tokens` 默认 4096，可按模型限制调整。
+- Chat Completions 默认使用客户端或上游的输出长度设置，不再强加 4096；可选 `max_output_tokens` 仅在客户端未传长度参数时生效。Messages / Responses 的默认值仍为 4096。
 - 默认不使用环境代理。确需代理时设置 `environment_proxy: true`；内部 CA 可通过 `ca_file` 指定 PEM 证书文件，不关闭 TLS 校验。
 - 日志仅包含路由、耗时和错误类别，不打印请求正文或密钥。HTTP 401/403 检查认证和权限，404 检查模型/路径，502 检查网络、证书或上游协议。
 
@@ -75,8 +97,16 @@ python -m codeagent_gateway serve
 python -m unittest discover -s tests -v
 ```
 
-测试使用本机模拟 HTTP 上游和模拟 W3 响应，不访问公司服务。CI 配置覆盖 Windows/Linux 和 Python 3.11/3.13；以实际 Actions 运行结果为准。
+测试使用本机模拟 HTTP 上游和模拟 W3 响应，不访问公司服务。普通测试无需额外依赖；安装 `python -m pip install -r tests/requirements-sdk.txt` 后还会运行官方 OpenAI Python SDK 的 JSON/流式工具/异常兼容测试。SDK 仅用于测试，不是网关运行依赖。CI 配置覆盖 Windows/Linux 和 Python 3.11/3.13；以实际 Actions 运行结果为准。
 
 内网验收顺序：登录 → 模型目录 → 简单文本 → 流式文本 → 工具调用/回传 → 目标客户端多步文件任务。先保存脱敏请求形状和错误类别，再补齐客户端实际需要的协议差异；不要以一次聊天成功判断 Agent 兼容。
 
 W3 登录沿用 Provider 的授权、轮询、用户验证和刷新端点；构造授权 URL 时补齐了原 ZIP 字符串中缺少的 `?`，将自动探测与认证请求头生成解耦，避免原代码的递归调用。上述修正是否符合实际内网服务，仍需现场确认。此私人仓库内置原 Provider 的服务地址及 OAuth 客户端标识，不包含用户账号、模型 ID 或密钥。原 ZIP 仅作为开发参考，不是安装或运行依赖。
+
+### 本轮实机验收建议
+
+更新代码后重启 `serve`。已登录且有配置时无需重新 `init`。先用支持 Chat Completions 的客户端，base URL 填 `http://127.0.0.1:8787/v1`，API key 填本地 gateway_key，模型从列表中选择真实 ID。
+
+依次验证普通聊天、流式长回答、读取文件工具调用和结果回传，再按模型能力测试图片、推理、JSON schema。若出错，记录客户端版本、模型 ID、HTTP 状态和错误类别；不要发送密钥或业务文件内容。Codex / Claude Code 的 Responses / Messages 兼容性留待后续专门验收。
+
+协议参考：[创建 Chat Completion](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)、[流式事件](https://developers.openai.com/api/reference/resources/chat/subresources/completions/streaming-events)。
