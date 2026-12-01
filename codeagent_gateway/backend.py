@@ -81,7 +81,7 @@ class Backend:
         body.setdefault('max_tokens', self.config.get('max_output_tokens', 4096))
         # Thinking protocol support is deferred; the initial text/tool adapter disables it.
         body['enable_thinking'] = False
-        url = self.w3.config['inference_base'].rstrip('/') + '/api/v2/chat/completions'
+        url = self.w3.inference_base().rstrip('/') + '/api/v2/chat/completions'
         response = self.transport.open(url, body, self.headers())
         return response
 

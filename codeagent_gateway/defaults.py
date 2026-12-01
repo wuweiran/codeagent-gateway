@@ -17,6 +17,8 @@ INFERENCE_HOSTS = {'yellow': 'https://snapengine.cida.cce.prod-szv-y.dragon.tool
 
 def w3_config(config):
     overrides = config.get('w3', {})
-    region = config.get('region', overrides.get('region'))
-    require(region in INFERENCE_HOSTS, 'Select region: yellow or green')
-    return {**DEFAULTS, 'inference_base': INFERENCE_HOSTS[region], **overrides, 'region': region}
+    region = config.get('region', overrides.get('region', 'auto'))
+    require(region in ('auto', *INFERENCE_HOSTS), 'region must be auto, yellow or green')
+    require(region != 'auto' or not overrides.get('inference_base'),
+            'Set an explicit region when overriding inference_base')
+    return {**DEFAULTS, 'inference_base': INFERENCE_HOSTS.get(region, ''), **overrides, 'region': region}

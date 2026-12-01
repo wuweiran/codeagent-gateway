@@ -12,9 +12,9 @@ from .errors import GatewayError
 from .server import make_server
 
 
-def initialize(path, region):
-    if region not in INFERENCE_HOSTS:
-        raise GatewayError('Choose --region yellow or green')
+def initialize(path, region='auto'):
+    if region not in ('auto', *INFERENCE_HOSTS):
+        raise GatewayError('Choose --region auto, yellow or green')
     value = {'region': region, 'gateway_key': secrets.token_urlsafe(24),
              'port': 8787, 'timeout': 120, 'max_concurrent': 3, 'models': {}}
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -30,7 +30,7 @@ def main(argv=None):
     parser.add_argument('--config', type=Path, default=Path('gateway.json'), help='Config file (default: ./gateway.json)')
     commands = parser.add_subparsers(dest='command', required=True)
     init = commands.add_parser('init', help='Create configuration without overwriting existing files')
-    init.add_argument('--region', required=True, choices=tuple(INFERENCE_HOSTS), help='CodeAgent service region')
+    init.add_argument('--region', default='auto', choices=('auto', *INFERENCE_HOSTS), help='Normally detected automatically; override for troubleshooting')
     login = commands.add_parser('login', help='Log in to W3 using the system browser and MFA')
     login.add_argument('--account', help='W3 account; prompted if omitted')
     commands.add_parser('models', help='Read available model IDs from the configured upstream')

@@ -3,6 +3,7 @@ import base64
 import ctypes
 import json
 import math
+import logging
 import os
 import threading
 import time
@@ -12,6 +13,7 @@ from ctypes import wintypes
 from urllib.parse import urlencode, urlsplit
 
 from .errors import GatewayError, require
+from .defaults import INFERENCE_HOSTS
 
 
 def business_data(payload):
@@ -75,11 +77,14 @@ class W3Session:
     def __init__(self, config, path, transport):
         self.config, self.path, self.transport = config, path, transport
         self.lock = threading.Lock()
-        for key in ('api_base', 'auth_base', 'inference_base'):
+        self.route_lock = threading.Lock()
+        self.selected_region = None
+        keys = ('api_base', 'auth_base') if config.get('region') == 'auto' else ('api_base', 'auth_base', 'inference_base')
+        for key in keys:
             parsed = urlsplit(config.get(key, ''))
             require(parsed.scheme == 'https' and parsed.hostname and not parsed.query and not parsed.fragment,
                     f'w3.{key} must be an HTTPS base URL without query parameters')
-        require(config.get('region') and config['region'] != 'auto', 'Select an explicit W3 region; auto detection is not implemented')
+        require(config.get('region') in ('auto', *INFERENCE_HOSTS), 'Invalid W3 region')
         self.session = None
 
     def token(self, payload, account):
@@ -151,23 +156,55 @@ class W3Session:
             self.session = session
             return dict(session)
 
-    def headers(self):
+    def inference_base(self):
+        if self.config['region'] != 'auto':
+            return self.config['inference_base']
+        with self.route_lock:
+            if self.selected_region:
+                return INFERENCE_HOSTS[self.selected_region]
+            failures = []
+            for region, host in INFERENCE_HOSTS.items():
+                headers = self.headers(region=region)
+                try:
+                    payload = self.transport.json(host + '/chat/models?checkUserPermission=TRUE',
+                                                  headers=headers, timeout=5)
+                    self.catalog(payload)  # A reachable HTML/error page is not a successful probe.
+                except GatewayError as error:
+                    failures.append(f'{region}: {error.code} (HTTP {error.status})')
+                    continue
+                except (OSError, ValueError):
+                    failures.append(f'{region}: invalid response or network timeout')
+                    continue
+                self.selected_region = region
+                logging.getLogger(__name__).info('Selected CodeAgent service: %s', region)
+                return host
+            raise GatewayError('Cannot automatically select a CodeAgent service. Check company network/VPN, '
+                               'permissions and certificates. ' + '; '.join(failures), 502, 'region_detection_failed')
+
+    def headers(self, region=None):
         session = self.access()
         version = self.config.get('client_version', '1.2615.01')
         return {'x-auth-token': session['access_token'], 'x-agent-user-account': session['account'],
                 'department': session.get('department', ''), 'x-agent-user-department': session.get('department', ''),
-                'Agent-Type': 'AgentCenter', 'area': self.config['region'], 'plugin-version': 'cli-' + version,
+                'Agent-Type': 'AgentCenter', 'area': region or self.selected_region or ('' if self.config['region'] == 'auto' else self.config['region']), 'plugin-version': 'cli-' + version,
                 'x-agent-client-version': version, 'app-id': self.config['client_id'],
                 'x-innercc-request-kind': 'chat', 'x-error-propagation': 'true', 'X-Language': 'en-us'}
 
     def models(self):
         data = self.transport.json(self.config['api_base'].rstrip('/') + '/chat/models?checkUserPermission=TRUE', headers=self.headers())
+        return self.catalog(data)
+
+    @staticmethod
+    def catalog(data):
         rows = business_data(data) if isinstance(data, dict) else data
         if isinstance(rows, dict):
             rows = rows.get('models', rows.get('list'))
-        require(isinstance(rows, list), 'Unrecognized W3 model catalog')
+        if not isinstance(rows, list):
+            raise GatewayError('Unrecognized W3 model catalog', 502, 'w3_error')
         result = []
         for row in rows:
+            if not isinstance(row, (str, dict)):
+                raise GatewayError('Unrecognized W3 model entry', 502, 'w3_error')
             model = row if isinstance(row, str) else next((row[k] for k in ('modelId', 'model', 'name', 'id') if row.get(k)), None)
             if model:
                 result.append({'id': model})

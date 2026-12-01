@@ -25,12 +25,13 @@
 无需准备 Provider ZIP，直接执行：
 
 ```powershell
-python -m codeagent_gateway init --region yellow
+python -m codeagent_gateway init
 python -m codeagent_gateway login
 python -m codeagent_gateway models
 ```
 
-- `yellow` 仅为区域示例，请使用此前成功配置的区域。支持 `yellow` 和 `green`；暂不自动探测。
+- 默认自动选择服务，无需了解区域。首次推理前依次验证服务的模型目录，单个候选网络操作超时为 5 秒；成功结果在当前进程内缓存，失败明确报错，不盲目回退。目录探测通过仍不代表实际推理权限通过。
+- 仅排障时使用 `init --region yellow` 或 `green`。已有配置不会自动修改；此前生成的配置可将 `"region"` 改为 `"auto"`，旧版 `w3.inference_base` 覆盖项需一并删除。
 - `init` 创建本地配置；已有配置不会覆盖。W3 接入逻辑和服务地址已纳入代码，不加载外部 Provider。
 - `login` 提示输入 W3 账号，打开系统浏览器完成登录/MFA，验证用户信息后保存会话；不要求填写或保存密码。
 - `models` 查询上游目录，返回真实模型 ID。不要从模型显示名称猜 ID。
@@ -89,4 +90,4 @@ python -m unittest discover -s tests -v
 
 内网验收顺序：登录 → 模型目录 → 简单文本 → 流式文本 → 工具调用/回传 → 目标客户端多步文件任务。先保存脱敏请求形状和错误类别，再补齐客户端实际需要的协议差异；不要以一次聊天成功判断 Agent 兼容。
 
-W3 登录沿用 Provider 的授权、轮询、用户验证和刷新端点；构造授权 URL 时补齐了原 ZIP 字符串中缺少的 `?`，明确选区避免其自动选区路径问题。上述修正是否符合实际内网服务，仍需现场确认。此私人仓库内置原 Provider 的服务地址及 OAuth 客户端标识，不包含用户账号、模型 ID 或密钥。原 ZIP 仅作为开发参考，不是安装或运行依赖。
+W3 登录沿用 Provider 的授权、轮询、用户验证和刷新端点；构造授权 URL 时补齐了原 ZIP 字符串中缺少的 `?`，将自动探测与认证请求头生成解耦，避免原代码的递归调用。上述修正是否符合实际内网服务，仍需现场确认。此私人仓库内置原 Provider 的服务地址及 OAuth 客户端标识，不包含用户账号、模型 ID 或密钥。原 ZIP 仅作为开发参考，不是安装或运行依赖。

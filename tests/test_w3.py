@@ -20,7 +20,10 @@ class FakeTransport:
 
     def json(self, url, body=None, headers=None, timeout=None):
         self.calls.append((url, body, headers))
-        return next(self.replies)
+        reply = next(self.replies)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
 
 
 class W3Tests(unittest.TestCase):
@@ -91,7 +94,54 @@ class W3Tests(unittest.TestCase):
             initialize(path, 'green')
         self.assertEqual(json.loads(path.read_text()), result)
         with self.assertRaises(GatewayError):
-            initialize(self.path.parent / 'invalid.json', 'auto')
+            initialize(self.path.parent / 'invalid.json', 'blue')
+
+    def auto_session(self, replies):
+        from codeagent_gateway.defaults import w3_config
+        transport = FakeTransport(replies)
+        session = W3Session(w3_config({}), self.path, transport)
+        session.session = dict(account='user', access_token='token', expires=time.time() + 3600)
+        return session, transport
+
+    def test_default_init_is_auto(self):
+        self.assertEqual(initialize(self.path.parent / 'gateway.json')['region'], 'auto')
+
+    def test_auto_fallback_and_cache(self):
+        from codeagent_gateway.defaults import INFERENCE_HOSTS
+        session, transport = self.auto_session([{'error': 'unavailable'}, {'data': []}])
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            hosts = list(pool.map(lambda _: session.inference_base(), range(8)))
+        self.assertEqual(hosts, [INFERENCE_HOSTS['green']] * 8)
+        self.assertEqual(len(transport.calls), 2)
+        self.assertEqual(transport.calls[0][2]['area'], 'yellow')
+        self.assertEqual(transport.calls[1][2]['area'], 'green')
+        self.assertEqual(session.headers()['area'], 'green')
+
+    def test_auto_network_timeout_tries_next_service(self):
+        session, transport = self.auto_session([TimeoutError(), {'data': []}])
+        self.assertTrue(session.inference_base())
+        self.assertEqual(session.selected_region, 'green')
+        self.assertEqual(len(transport.calls), 2)
+
+    def test_auto_all_fail_does_not_cache_or_guess(self):
+        session, transport = self.auto_session([{'data': 'invalid'}, {'error': 'denied'}, {'data': []}])
+        with self.assertRaises(GatewayError) as error:
+            session.inference_base()
+        self.assertEqual(error.exception.code, 'region_detection_failed')
+        self.assertIsNone(session.selected_region)
+        self.assertTrue(session.inference_base())
+        self.assertEqual(len(transport.calls), 3)
+
+    def test_model_directory_does_not_require_region_probe(self):
+        session, transport = self.auto_session([{'data': [{'modelId': 'actual'}]}])
+        self.assertEqual(session.models(), {'data': [{'id': 'actual'}]})
+        self.assertEqual(len(transport.calls), 1)
+        self.assertTrue(transport.calls[0][0].startswith(session.config['api_base']))
+        self.assertEqual(transport.calls[0][2]['area'], '')
+
+    def test_manual_region_skips_probe(self):
+        session = W3Session(self.cfg, self.path, FakeTransport([]))
+        self.assertEqual(session.inference_base(), self.cfg['inference_base'])
 
     def test_expiry_milliseconds(self):
         session = W3Session(self.cfg, self.path, FakeTransport([]))
