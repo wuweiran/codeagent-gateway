@@ -101,7 +101,7 @@ class W3Session:
             expires /= 1000
         return {'account': account, 'access_token': data['access_token'], 'refresh_token': data.get('refresh_token', ''), 'expires': expires}
 
-    def login(self, account, announce=print):
+    def login(self, account, announce=print, *, password=''):
         require(isinstance(account, str) and account.strip(), 'Account is required')
         account = account.strip()
         cfg = self.config
@@ -113,9 +113,19 @@ class W3Session:
         authorize = cfg['auth_base'].rstrip('/') + '/oauth2/authorize?' + urlencode({
             'client_id': cfg['client_id'], 'redirect_uri': callback, 'scope': cfg['scope'],
             'response_type': 'code', 'scope_resource': cfg['scope_resource']})
-        announce('Complete W3 login and MFA in your browser. Press Ctrl+C to cancel.')
-        if not webbrowser.open(authorize):
-            announce('Open this authorization URL in your browser: ' + authorize)
+        authorized = False
+        if password:
+            from .password_login import authorize_password
+            try:
+                authorized = authorize_password(self, account, password, authorize, announce)
+            finally:
+                password = None
+        if not authorized:
+            if hasattr(self.transport, 'cookies'):
+                self.transport.cookies.clear()
+            announce('Complete W3 login and MFA in your browser. Press Ctrl+C to cancel.')
+            if not webbrowser.open(authorize):
+                announce('Open this authorization URL in your browser: ' + authorize)
         announce('W3 [token]: waiting for browser authorization callback...')
         deadline = time.monotonic() + 300
         while time.monotonic() < deadline:
@@ -177,7 +187,7 @@ class W3Session:
             for region, host in INFERENCE_HOSTS.items():
                 headers = self.headers(region=region)
                 try:
-                    payload = self.transport.json(host + '/chat/models?checkUserPermission=TRUE',
+                    payload = self.transport.json(host + '/chat/modles?checkUserPermission=TRUE',
                                                   headers=headers, timeout=5)
                     self.catalog(payload)  # A reachable HTML/error page is not a successful probe.
                 except GatewayError as error:
@@ -202,7 +212,7 @@ class W3Session:
                 'x-innercc-request-kind': 'chat', 'x-error-propagation': 'true', 'X-Language': 'en-us'}
 
     def models(self):
-        data = self.transport.json(self.config['api_base'].rstrip('/') + '/chat/models?checkUserPermission=TRUE', headers=self.headers())
+        data = self.transport.json(self.config['api_base'].rstrip('/') + '/chat/modles?checkUserPermission=TRUE', headers=self.headers())
         return self.catalog(data)
 
     @staticmethod

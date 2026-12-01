@@ -36,7 +36,7 @@ class ModelsTests(unittest.TestCase):
     def test_login_lists_without_prompt_or_config_mutation(self):
         before = self.path.read_bytes()
         self.backend.w3.login = Mock()
-        with patch('codeagent_gateway.cli.Backend', return_value=self.backend), patch('builtins.input', side_effect=AssertionError('unexpected selection')), contextlib.redirect_stdout(io.StringIO()) as output:
+        with patch('codeagent_gateway.cli.Backend', return_value=self.backend), patch('codeagent_gateway.cli.getpass.getpass', return_value=''), patch('builtins.input', side_effect=AssertionError('unexpected selection')), contextlib.redirect_stdout(io.StringIO()) as output:
             self.assertEqual(main(['--config', str(self.path), 'login', '--account', 'user']), 0)
         self.assertIn('real-two', output.getvalue())
         self.assertEqual(self.path.read_bytes(), before)

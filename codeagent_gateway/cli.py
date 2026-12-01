@@ -1,6 +1,7 @@
 """Commands are intentionally small: init, login, models, serve."""
 import argparse
 import json
+import getpass
 import logging
 import os
 from pathlib import Path
@@ -25,13 +26,25 @@ def initialize(path, region='auto'):
     return value
 
 
+def prompt_login(backend, account=None):
+    account = account or input('W3 account: ').strip()
+    password = getpass.getpass('W3 password (Enter for browser login): ')
+    try:
+        backend.w3.login(account, password=password)
+    finally:
+        password = None
+    print('Login verified. Session saved locally; no password is stored.')
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Local CodeAgent API gateway; no GUI or agent runtime')
     parser.add_argument('--config', type=Path, default=Path('gateway.json'), help='Config file (default: ./gateway.json)')
     commands = parser.add_subparsers(dest='command', required=True)
     init = commands.add_parser('init', help='Create configuration without overwriting existing files')
     init.add_argument('--region', default='auto', choices=('auto', *INFERENCE_HOSTS), help='Normally detected automatically; override for troubleshooting')
-    login = commands.add_parser('login', help='Log in to W3 using the system browser and MFA')
+    start = commands.add_parser('start', help='Initialize, log in if needed, and start the gateway')
+    start.add_argument('--account', help='W3 account; prompted when login is needed')
+    login = commands.add_parser('login', help='Log in with a password, or leave it blank for browser login')
     login.add_argument('--account', help='W3 account; prompted if omitted')
     commands.add_parser('models', help='List available models')
     commands.add_parser('serve', help='Start the loopback-only API gateway')
@@ -42,16 +55,31 @@ def main(argv=None):
             initialize(args.config, args.region)
             print(f'Created {args.config}. Next: run login.')
             return 0
+        if args.command == 'start' and not args.config.exists():
+            initialize(args.config)
+            print(f'Created {args.config}.')
         config = json.loads(args.config.read_text(encoding='utf-8'))
         backend = Backend(config, args.config.resolve().parent)
         if args.command == 'login':
-            backend.w3.login(args.account or input('W3 account: '))
-            print('Login verified. Session saved locally; no password is stored.')
+            prompt_login(backend, args.account)
             print(json.dumps(backend.discover(), ensure_ascii=False, indent=2))
         elif args.command == 'models':
             print(json.dumps(backend.discover(), ensure_ascii=False, indent=2))
         else:
-            catalog = backend.discover()['data']
+            if args.command == 'start':
+                try:
+                    backend.w3.access()
+                except GatewayError as error:
+                    if error.code != 'login_required' and error.status not in (401, 403):
+                        raise
+                    prompt_login(backend, args.account)
+            try:
+                catalog = backend.discover()['data']
+            except GatewayError as error:
+                if args.command != 'start' or error.status != 401:
+                    raise
+                prompt_login(backend, args.account)
+                catalog = backend.discover()['data']
             if not catalog:
                 raise GatewayError('No models available for this account; check CodeAgent permissions')
             print(f'{len(catalog)} models available. Select a model in your client.')
@@ -66,7 +94,7 @@ def main(argv=None):
     except KeyboardInterrupt:
         print('\nStopped.')
         return 0
-    except (GatewayError, OSError, ValueError, KeyError) as error:
+    except (GatewayError, OSError, ValueError, KeyError, EOFError) as error:
         # Configuration errors may contain secrets; print only safe explicit errors.
         print('Error: ' + (str(error) if isinstance(error, GatewayError) else 'Cannot load/write configuration or access the requested file. Check paths and JSON fields.'))
         return 1

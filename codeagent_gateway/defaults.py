@@ -4,7 +4,8 @@ No credentials or plugin runtime are included.
 """
 from .errors import require
 
-DEFAULTS = {'auth_base': 'https://ssoproxysvr.cd-cloud-ssoproxysvr.szv.dragon.tools.huawei.com/ssoproxysvr',
+DEFAULTS = {'login_url': 'https://login.huawei.com/login1/rest/hwidcenter/login',
+ 'auth_base': 'https://ssoproxysvr.cd-cloud-ssoproxysvr.szv.dragon.tools.huawei.com/ssoproxysvr',
  'api_base': 'https://codeagentcli.rnd.huawei.com/codeAgentPro',
  'client_id': 'com.huawei.devmind.codebot.apibot',
  'scope': '1000:1002',

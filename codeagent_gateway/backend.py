@@ -20,7 +20,8 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 class Transport:
     def __init__(self, config):
-        context = ssl.create_default_context(cafile=config.get('ca_file'))
+        context = self.tls = ssl.create_default_context(cafile=config.get('ca_file'))
+        self.environment_proxy = config.get('environment_proxy', False)
         self.cookies = http.cookiejar.CookieJar()
         handlers = [NoRedirect(), urllib.request.HTTPCookieProcessor(self.cookies), urllib.request.HTTPSHandler(context=context)]
         if not config.get('environment_proxy', False):
@@ -57,6 +58,31 @@ class Transport:
         except (OSError, urllib.error.URLError):
             raise GatewayError('Cannot reach upstream or request timed out; check network, proxy and CA configuration',
                                502, 'upstream_connection_error') from None
+
+    def authorization(self, url, body, headers, allowed):
+        from .password_login import origin
+        require(origin(url) in allowed, 'Unconfigured authorization destination')
+        class Redirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, response_headers, newurl):
+                require(origin(newurl) in allowed, 'Authorization redirected to an unconfigured service')
+                redirected = super().redirect_request(req, fp, code, msg, response_headers, newurl)
+                if redirected and origin(newurl) != origin(req.full_url):
+                    for name in ('Cookie', 'Authorization', 'X-auth-token'):
+                        redirected.remove_header(name)
+                return redirected
+        handlers = [Redirect(), urllib.request.HTTPSHandler(context=self.tls),
+                    urllib.request.HTTPCookieProcessor(self.cookies)]
+        if not self.environment_proxy:
+            handlers.append(urllib.request.ProxyHandler({}))
+        opener = urllib.request.build_opener(*handlers)
+        try:
+            return opener.open(urllib.request.Request(url, data=body, headers=headers), timeout=20)
+        except urllib.error.HTTPError as error:
+            status = error.code
+            error.close()
+            raise GatewayError(f'W3 [authorize] HTTP {status}', status, 'w3_authorize_error') from None
+        except (OSError, urllib.error.URLError):
+            raise GatewayError('W3 [authorize] Connection failed; check network and certificates', 502, 'w3_authorize_error') from None
 
     def json(self, url, body=None, headers=None, timeout=None):
         with self.open(url, body, headers, timeout) as response:

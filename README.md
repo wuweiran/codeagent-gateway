@@ -25,15 +25,15 @@ Chat Completions 已改为独立的协议透传通道；Messages / Responses 仍
 无需准备 Provider ZIP，直接执行：
 
 ```powershell
-python -m codeagent_gateway init
-python -m codeagent_gateway login
-python -m codeagent_gateway serve
+python -m codeagent_gateway start
 ```
 
 - 默认自动选择服务，无需了解区域。首次推理前依次验证服务的模型目录，单个候选网络操作超时为 5 秒；成功结果在当前进程内缓存，失败明确报错，不盲目回退。目录探测通过仍不代表实际推理权限通过。
 - 仅排障时使用 `init --region yellow` 或 `green`。已有配置不会自动修改；此前生成的配置可将 `"region"` 改为 `"auto"`，旧版 `w3.inference_base` 覆盖项需一并删除。
 - `init` 创建本地配置；已有配置不会覆盖。W3 接入逻辑和服务地址已纳入代码，不加载外部 Provider。
-- `login` 提示输入 W3 账号，打开系统浏览器完成登录/MFA，验证用户信息后保存会话；不要求填写或保存密码。
+- `start` 自动创建缺失配置、复用或刷新本地会话，必要时提示登录，然后查询模型目录并启动服务。已有配置不会覆盖，目录 404 不会误触发重新登录。
+- 登录时输入 W3 账号，密码隐藏输入；密码留空直接打开浏览器，输入密码则尝试 SSO 授权，遇到 MFA 转浏览器。密码不写入配置、会话或日志。
+- `login` 可用于主动重新登录；`init`、`models`、`serve` 保留为排障命令，日常只需 `start`。
 - 登录后自动获取并显示账号可用的真实模型 ID，不要求选择默认模型，也不写入模型映射。
 - `serve` 自动获取模型目录，客户端通过 `/v1/models` 获取并选择真实模型，不需要编辑网关 JSON。若客户端不支持模型列表，需要在客户端填写真实模型 ID。
 - 客户端 API key 使用 `gateway.json` 中自动生成的 `gateway_key`。
@@ -112,3 +112,5 @@ W3 登录沿用 Provider 的授权、轮询、用户验证和刷新端点；构�
 协议参考：[创建 Chat Completion](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)、[流式事件](https://developers.openai.com/api/reference/resources/chat/subresources/completions/streaming-events)。
 
 登录诊断：`W3 [token]` 表示等待/领取浏览器授权令牌，`W3 [verify]` 表示已领到令牌、正在验证账号。浏览器显示授权成功不等于 CLI 已取得并验证令牌；HTTP 400 会显示失败端点，不盲目重试。登录接口 Cookie 只保存在进程内，不读取浏览器 Cookie。此修复补齐原 Provider 的 Cookie 处理，是否解决特定内网登录失败仍需实测。
+
+模型目录路径使用实机确认的 `/chat/modles?checkUserPermission=TRUE`（服务端就是这个拼写），包括自动区域探测。密码登录新增流程尚待内网验证；浏览器登录仍使用已修正的 `redirectUrl`。
