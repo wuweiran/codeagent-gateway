@@ -89,7 +89,7 @@ class W3Tests(unittest.TestCase):
         self.assertTrue(resolved['inference_base'].startswith('https://'))
         self.assertEqual(resolved['region'], 'yellow')
         self.assertNotIn('backend', result)
-        self.assertEqual(result['models'], {})
+        self.assertNotIn('models', result)
         with self.assertRaises(FileExistsError):
             initialize(path, 'green')
         self.assertEqual(json.loads(path.read_text()), result)

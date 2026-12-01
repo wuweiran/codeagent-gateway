@@ -78,6 +78,7 @@ class GatewayTests(unittest.TestCase):
         cls.upthread = threading.Thread(target=cls.upstream.serve_forever, daemon=True)
         cls.upthread.start()
         cls.backend = Backend({'region': 'yellow', 'models': {'public': 'actual'}}, Path(cls.temp.name))
+        cls.backend.w3.models = lambda: {'data': [{'id': 'actual'}]}
         cls.backend.w3.session = dict(account='fixture', access_token='fixture', expires=9999999999)
         real_open = cls.backend.transport.open
         def local_open(url, body=None, headers=None, timeout=None):

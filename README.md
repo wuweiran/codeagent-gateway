@@ -27,30 +27,19 @@
 ```powershell
 python -m codeagent_gateway init
 python -m codeagent_gateway login
-python -m codeagent_gateway models
+python -m codeagent_gateway serve
 ```
 
 - 默认自动选择服务，无需了解区域。首次推理前依次验证服务的模型目录，单个候选网络操作超时为 5 秒；成功结果在当前进程内缓存，失败明确报错，不盲目回退。目录探测通过仍不代表实际推理权限通过。
 - 仅排障时使用 `init --region yellow` 或 `green`。已有配置不会自动修改；此前生成的配置可将 `"region"` 改为 `"auto"`，旧版 `w3.inference_base` 覆盖项需一并删除。
 - `init` 创建本地配置；已有配置不会覆盖。W3 接入逻辑和服务地址已纳入代码，不加载外部 Provider。
 - `login` 提示输入 W3 账号，打开系统浏览器完成登录/MFA，验证用户信息后保存会话；不要求填写或保存密码。
-- `models` 查询上游目录，返回真实模型 ID。不要从模型显示名称猜 ID。
+- 登录后自动获取并显示账号可用的真实模型 ID，不要求选择默认模型，也不写入模型映射。
+- `serve` 自动获取模型目录，客户端通过 `/v1/models` 获取并选择真实模型，不需要编辑网关 JSON。若客户端不支持模型列表，需要在客户端填写真实模型 ID。
+- 客户端 API key 使用 `gateway.json` 中自动生成的 `gateway_key`。
+- 单独查看或刷新模型目录可执行 `python -m codeagent_gateway models`。登录已成功但目录查询失败时，可通过该命令重试，不必重新登录。
 
-打开生成的 `gateway.json`，把 `models` 改为真实 ID 对照，例如：
-
-```json
-"models": {
-  "codeagent": "这里填写 models 命令返回的真实 ID"
-}
-```
-
-保存后启动：
-
-```powershell
-python -m codeagent_gateway serve
-```
-
-保持此终端运行，客户端模型填 `codeagent`，API key 填配置里自动生成的 `gateway_key`。停止用 Ctrl+C。配置变更后重启服务。
+保持 `serve` 终端运行，停止用 Ctrl+C。不提供别名设置或 CLI 默认模型选择。
 
 可选安装方式为 `python -m pip install .`，之后可用 `codeagent-gateway` 代替 `python -m codeagent_gateway`。指定其他配置文件时，全局参数放在子命令前：`python -m codeagent_gateway --config C:\path\gateway.json serve`。
 
@@ -71,7 +60,7 @@ python -m codeagent_gateway serve
 默认只监听 `127.0.0.1:8787`，请求需要 `gateway_key`，支持 Bearer 或 `x-api-key`。不提供公网部署模式。
 
 - `GET /health`：网关是否启动，不检查上游。
-- `GET /v1/models`：客户端可用的已配置别名，需要网关密钥。
+- `GET /v1/models`：查询上游并返回真实模型，需要网关密钥。
 - `models` 命令：真正查询上游目录；目录成功不代表推理权限也成功。
 - `max_concurrent` 默认 3，超限返回 429；不假定上游账号一定有 3 并发权限。
 - `max_output_tokens` 默认 4096，可按模型限制调整。

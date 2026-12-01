@@ -61,7 +61,8 @@ class Backend:
         self.transport = Transport(config)
         require(config.get('backend', 'w3') == 'w3', 'Only CodeAgent is supported; recreate legacy OpenAI configuration with init')
         self.w3 = W3Session(w3_config(config), config_dir / 'session.json', self.transport)
-        self.mapping = config.get('models', {})
+        self.catalog = None
+        self.mapping = dict(config.get('models', {}))
         require(isinstance(self.mapping, dict) and all(isinstance(k, str) and isinstance(v, str) and k and v for k, v in self.mapping.items()),
                 'models must map public aliases to actual model IDs')
 
@@ -69,15 +70,25 @@ class Backend:
         return self.w3.headers()
 
     def model_list(self):
-        return [{'id': name, 'object': 'model', 'created': 0, 'owned_by': 'codeagent-gateway'} for name in self.mapping]
+        catalog = self.discover()['data']
+        names = dict.fromkeys(row['id'] for row in catalog)
+        return [{'id': name, 'object': 'model', 'created': 0, 'owned_by': 'codeagent-gateway'} for name in names]
 
     def discover(self):
-        return self.w3.models()
+        result = self.w3.models()
+        self.catalog = {row['id'] for row in result['data']}
+        return result
 
     def open_completion(self, request):
-        if request.model not in self.mapping:
-            raise GatewayError('Unknown model alias; configure models or inspect /v1/models', 404, 'model_not_found')
-        body = dict(request.body, model=self.mapping[request.model])
+        if request.model in self.mapping:
+            model = self.mapping[request.model]
+        else:
+            if self.catalog is None:
+                self.discover()
+            if request.model not in self.catalog:
+                raise GatewayError('Unknown model; refresh /v1/models or run models', 404, 'model_not_found')
+            model = request.model
+        body = dict(request.body, model=model)
         body.setdefault('max_tokens', self.config.get('max_output_tokens', 4096))
         # Thinking protocol support is deferred; the initial text/tool adapter disables it.
         body['enable_thinking'] = False

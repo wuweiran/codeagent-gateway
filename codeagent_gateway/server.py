@@ -64,6 +64,8 @@ def make_server(backend, key, port=8787, max_concurrent=3):
                     return self.respond(200, {'object': 'list', 'data': data, 'has_more': False,
                                              'first_id': data[0]['id'] if data else None, 'last_id': data[-1]['id'] if data else None})
                 self.failure(GatewayError('Endpoint not supported', 404, 'not_found_error'))
+            except GatewayError as error:
+                self.failure(error)
             except (ConnectionError, TimeoutError):
                 pass
 

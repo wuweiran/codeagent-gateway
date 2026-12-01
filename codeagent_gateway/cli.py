@@ -16,7 +16,7 @@ def initialize(path, region='auto'):
     if region not in ('auto', *INFERENCE_HOSTS):
         raise GatewayError('Choose --region auto, yellow or green')
     value = {'region': region, 'gateway_key': secrets.token_urlsafe(24),
-             'port': 8787, 'timeout': 120, 'max_concurrent': 3, 'models': {}}
+             'port': 8787, 'timeout': 120, 'max_concurrent': 3}
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, 'w', encoding='utf-8') as output:
@@ -33,25 +33,28 @@ def main(argv=None):
     init.add_argument('--region', default='auto', choices=('auto', *INFERENCE_HOSTS), help='Normally detected automatically; override for troubleshooting')
     login = commands.add_parser('login', help='Log in to W3 using the system browser and MFA')
     login.add_argument('--account', help='W3 account; prompted if omitted')
-    commands.add_parser('models', help='Read available model IDs from the configured upstream')
+    commands.add_parser('models', help='List available models')
     commands.add_parser('serve', help='Start the loopback-only API gateway')
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format='%(levelname)s %(message)s')
     try:
         if args.command == 'init':
             initialize(args.config, args.region)
-            print(f'Created {args.config}. Configure model aliases before serving.')
+            print(f'Created {args.config}. Next: run login.')
             return 0
         config = json.loads(args.config.read_text(encoding='utf-8'))
         backend = Backend(config, args.config.resolve().parent)
         if args.command == 'login':
             backend.w3.login(args.account or input('W3 account: '))
             print('Login verified. Session saved locally; no password is stored.')
+            print(json.dumps(backend.discover(), ensure_ascii=False, indent=2))
         elif args.command == 'models':
             print(json.dumps(backend.discover(), ensure_ascii=False, indent=2))
         else:
-            if not backend.mapping:
-                raise GatewayError('Configure at least one model alias in gateway.json; use models to discover IDs')
+            catalog = backend.discover()['data']
+            if not catalog:
+                raise GatewayError('No models available for this account; check CodeAgent permissions')
+            print(f'{len(catalog)} models available. Select a model in your client.')
             port, concurrency = config.get('port', 8787), config.get('max_concurrent', 3)
             if type(port) is not int or not 1024 <= port <= 65535 or type(concurrency) is not int or not 1 <= concurrency <= 32:
                 raise GatewayError('port must be 1024..65535 and max_concurrent 1..32')

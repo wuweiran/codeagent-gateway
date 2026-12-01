@@ -206,6 +206,8 @@ class W3Session:
             if not isinstance(row, (str, dict)):
                 raise GatewayError('Unrecognized W3 model entry', 502, 'w3_error')
             model = row if isinstance(row, str) else next((row[k] for k in ('modelId', 'model', 'name', 'id') if row.get(k)), None)
-            if model:
+            if isinstance(model, str) and model.strip():
                 result.append({'id': model})
+        if rows and not result:
+            raise GatewayError('Model catalog contains no valid IDs', 502, 'w3_error')
         return {'data': result}
