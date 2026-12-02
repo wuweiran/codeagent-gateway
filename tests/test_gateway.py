@@ -145,7 +145,7 @@ class GatewayTests(unittest.TestCase):
 
     def test_auth_models_and_unknown_model(self):
         self.assertEqual(self.call('/health', headers={})[0], 200)
-        self.assertEqual(self.call('/v1/models', headers={})[0], 401)
+        self.assertEqual(self.call('/v1/models', headers={})[0], 200)
         self.assertEqual(self.call('/v1/models?limit=10', headers={'x-api-key': KEY})[0], 200)
         status, _ = self.call('/v1/responses', {'model': 'missing', 'input': 'hi'})
         self.assertEqual(status, 404)

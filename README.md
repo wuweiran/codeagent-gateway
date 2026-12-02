@@ -36,7 +36,7 @@ python -m codeagent_gateway start
 - `login` 可用于主动重新登录；`init`、`models`、`serve` 保留为排障命令，日常只需 `start`。
 - 登录后自动获取并显示账号可用的真实模型 ID，不要求选择默认模型，也不写入模型映射。
 - `serve` 自动获取模型目录，客户端通过 `/v1/models` 获取并选择真实模型，不需要编辑网关 JSON。若客户端不支持模型列表，需要在客户端填写真实模型 ID。
-- 客户端 API key 使用 `gateway.json` 中自动生成的 `gateway_key`。
+- 客户端 API key 随便填写，例如 `local`；也允许不传。网关不生成或校验本地客户端 key，旧配置中的 `gateway_key` 会被忽略。
 - 单独查看或刷新模型目录可执行 `python -m codeagent_gateway models`。登录已成功但目录查询失败时，可通过该命令重试，不必重新登录。
 
 保持 `serve` 终端运行，停止用 Ctrl+C。不提供别名设置或 CLI 默认模型选择。
@@ -79,10 +79,10 @@ python -m codeagent_gateway start
 
 ## 配置与诊断
 
-默认只监听 `127.0.0.1:8787`，请求需要 `gateway_key`，支持 Bearer 或 `x-api-key`。不提供公网部署模式。
+默认只监听 `127.0.0.1:8787`，不校验客户端 API key。任意 Bearer / x-api-key 值或不传 key 均可，本地 key 不会转发给内部服务；W3 认证保持独立。不提供公网部署模式。
 
 - `GET /health`：网关是否启动，不检查上游。
-- `GET /v1/models`：查询上游并返回真实模型，需要网关密钥。
+- `GET /v1/models`：查询上游并返回真实模型，不要求客户端密钥。
 - `models` 命令：真正查询上游目录；目录成功不代表推理权限也成功。
 - `max_concurrent` 默认 3，超限返回 429；不假定上游账号一定有 3 并发权限。
 - Chat Completions 默认使用客户端或上游的输出长度设置，不再强加 4096；可选 `max_output_tokens` 仅在客户端未传长度参数时生效。Messages / Responses 的默认值仍为 4096。
@@ -105,7 +105,7 @@ W3 登录沿用 Provider 的授权、轮询、用户验证和刷新端点；原 
 
 ### 本轮实机验收建议
 
-更新代码后重启 `serve`。已登录且有配置时无需重新 `init`。先用支持 Chat Completions 的客户端，base URL 填 `http://127.0.0.1:8787/v1`，API key 填本地 gateway_key，模型从列表中选择真实 ID。
+更新代码后重启 `serve`。已登录且有配置时无需重新 `init`。先用支持 Chat Completions 的客户端，base URL 填 `http://127.0.0.1:8787/v1`，API key 随便填，例如 `local`，模型从列表中选择真实 ID。
 
 依次验证普通聊天、流式长回答、读取文件工具调用和结果回传，再按模型能力测试图片、推理、JSON schema。若出错，记录客户端版本、模型 ID、HTTP 状态和错误类别；不要发送密钥或业务文件内容。Codex / Claude Code 的 Responses / Messages 兼容性留待后续专门验收。
 
@@ -115,7 +115,7 @@ W3 登录沿用 Provider 的授权、轮询、用户验证和刷新端点；原 
 
 模型目录路径使用实机确认的 `/chat/modles?checkUserPermission=TRUE`（服务端就是这个拼写），仅用于 api_base 的模型目录查询，不向推理地址发送目录探测。密码登录新增流程尚待内网验证；浏览器登录仍使用已修正的 `redirectUrl`。
 
-启动时会逐行显示真实模型 ID、上游报告的上下文/输入/输出 token 上限和各客户端完整 base URL。上游未报告的限制显示未知，不猜测默认长度；`/v1/models` 同时保留这些扩展元数据，但客户端不一定自动读取。API key 必须填写配置中的 `gateway_key`，不能随便填。VS Code 的静态提示/工具超预算错误可能发生在发请求前：应核对客户端上下文和输出预留，减少不必要的 MCP 工具，并用新会话重试。
+启动时会逐行显示真实模型 ID、上游报告的上下文/输入/输出 token 上限和各客户端完整 base URL。上游未报告的限制显示未知，不猜测默认长度；`/v1/models` 同时保留这些扩展元数据，但客户端不一定自动读取。API key 可随便填写，无需随下载覆盖或初始化重新配置。VS Code 的静态提示/工具超预算错误可能发生在发请求前：应核对客户端上下文和输出预留，减少不必要的 MCP 工具，并用新会话重试。
 
 自动选区排障：终端会打印 `W3 [region:yellow]` / `W3 [region:green]` 的 TCP 主机/端口及 DNS、超时、拒绝连接等失败类别。TCP 探测不发送 HTTP 请求；后续 HTTP 推理错误单独记录。全部探测失败时会明确提示推理请求尚未发送。无需在 VS Code 查找完整错误正文，也不打印认证头或请求正文。
 

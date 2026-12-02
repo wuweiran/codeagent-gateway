@@ -1,6 +1,5 @@
 {
   "region": "auto",
-  "gateway_key": "replace-with-a-local-key-at-least-16-characters",
   "port": 8787,
   "timeout": 120,
   "max_concurrent": 3

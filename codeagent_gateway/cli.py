@@ -5,7 +5,6 @@ import getpass
 import logging
 import os
 from pathlib import Path
-import secrets
 
 from .backend import Backend
 from .defaults import INFERENCE_HOSTS
@@ -16,7 +15,7 @@ from .server import make_server
 def initialize(path, region='auto'):
     if region not in ('auto', *INFERENCE_HOSTS):
         raise GatewayError('Choose --region auto, yellow or green')
-    value = {'region': region, 'gateway_key': secrets.token_urlsafe(24),
+    value = {'region': region,
              'port': 8787, 'timeout': 120, 'max_concurrent': 3}
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -89,7 +88,7 @@ def main(argv=None):
             port, concurrency = config.get('port', 8787), config.get('max_concurrent', 3)
             if type(port) is not int or not 1024 <= port <= 65535 or type(concurrency) is not int or not 1 <= concurrency <= 32:
                 raise GatewayError('port must be 1024..65535 and max_concurrent 1..32')
-            with make_server(backend, config['gateway_key'], port, concurrency) as server:
+            with make_server(backend, port=port, max_concurrent=concurrency) as server:
                 base = f'http://127.0.0.1:{server.server_port}'
                 print(f'VS Code / Chat Completions base URL: {base}/v1')
                 print(f'Codex / Responses base URL: {base}/v1')
@@ -98,7 +97,7 @@ def main(argv=None):
                 print(f'Responses endpoint: {base}/v1/responses')
                 print(f'Messages endpoint: {base}/v1/messages')
                 print(f'Model list: {base}/v1/models')
-                print(f'API key: use gateway_key in {args.config.resolve()} (not an arbitrary value).')
+                print('API key: any value is accepted (for example: local); may also be omitted.')
                 print('Messages/Responses client compatibility is still experimental. Ctrl+C stops the server.', flush=True)
                 server.serve_forever()
         return 0

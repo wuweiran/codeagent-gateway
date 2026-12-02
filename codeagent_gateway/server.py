@@ -1,5 +1,4 @@
 """Loopback-only HTTP gateway with a shared backend and no agent loop."""
-import hmac
 import json
 import logging
 import threading
@@ -18,9 +17,8 @@ ROUTES = {'/v1/chat/completions': 'chat', '/v1/messages': 'messages', '/v1/respo
 MAX_BODY = 8 * 1024 * 1024
 
 
-def make_server(backend, key, port=8787, max_concurrent=3):
-    if not isinstance(key, str) or len(key) < 16:
-        raise GatewayError('gateway_key must contain at least 16 characters')
+def make_server(backend, key=None, port=8787, max_concurrent=3):
+    # Legacy key argument is ignored; loopback clients may use any key or none.
     slots = threading.BoundedSemaphore(max_concurrent)
 
     class Handler(BaseHTTPRequestHandler):
@@ -37,11 +35,6 @@ def make_server(backend, key, port=8787, max_concurrent=3):
             self.request_id = uuid.uuid4().hex[:8]
             self.connection.settimeout(30)
             self.stage('TCP connection accepted; waiting for HTTP request headers')
-
-        def authorized(self):
-            supplied = self.headers.get('Authorization', '')
-            supplied = supplied[7:] if supplied.startswith('Bearer ') else self.headers.get('x-api-key', '')
-            return hmac.compare_digest(supplied.encode(), key.encode())
 
         def respond(self, status, data, headers=None):
             raw = json.dumps(data, ensure_ascii=False).encode('utf-8')
@@ -67,8 +60,6 @@ def make_server(backend, key, port=8787, max_concurrent=3):
             try:
                 if path == '/health':
                     return self.respond(200, {'status': 'ok'})
-                if not self.authorized():
-                    return self.failure(GatewayError('Invalid gateway API key', 401, 'authentication_error'))
                 if path == '/v1/models':
                     self.stage('fetching upstream model catalog')
                     data = backend.model_list()
@@ -90,8 +81,6 @@ def make_server(backend, key, port=8787, max_concurrent=3):
             self.stage('received POST %s', path if protocol else '<unsupported route>')
             acquired, streaming, response = False, False, None
             try:
-                if not self.authorized():
-                    raise GatewayError('Invalid gateway API key', 401, 'authentication_error')
                 if protocol is None:
                     raise GatewayError('Endpoint not supported', 404, 'not_found_error')
                 if self.headers.get('Transfer-Encoding'):
@@ -102,7 +91,7 @@ def make_server(backend, key, port=8787, max_concurrent=3):
                     raise GatewayError('Invalid Content-Length') from None
                 if not 0 < size <= MAX_BODY:
                     raise GatewayError('Request size must be between 1 byte and 8 MiB', 413)
-                self.stage('authentication passed; reading request body (%s bytes)', size)
+                self.stage('reading request body (%s bytes)', size)
                 body = self.rfile.read(size)
                 if len(body) != size:
                     raise GatewayError('Incomplete request body')
