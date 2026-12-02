@@ -49,7 +49,7 @@ def main(argv=None):
     commands.add_parser('models', help='List available models')
     commands.add_parser('serve', help='Start the loopback-only API gateway')
     args = parser.parse_args(argv)
-    logging.basicConfig(level=logging.INFO, format='%(levelname)s %(message)s')
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s', datefmt='%H:%M:%S')
     try:
         if args.command == 'init':
             initialize(args.config, args.region)
