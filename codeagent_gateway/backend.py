@@ -2,6 +2,7 @@
 import json
 import http.cookiejar
 import ssl
+import socket
 import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
@@ -55,8 +56,14 @@ class Transport:
                                    status if 400 <= status <= 599 else 502, 'upstream_error', headers=retry_headers)
             failure.diagnostic = diagnostic
             raise failure from None
-        except (OSError, urllib.error.URLError):
-            raise GatewayError('Cannot reach upstream or request timed out; check network, proxy and CA configuration',
+        except (OSError, urllib.error.URLError) as error:
+            reason = getattr(error, 'reason', error)
+            category = ('TLS/certificate failure' if isinstance(reason, ssl.SSLError) else
+                        'DNS lookup failure' if isinstance(reason, socket.gaierror) else
+                        'network timeout' if isinstance(reason, TimeoutError) else
+                        'connection refused' if isinstance(reason, ConnectionRefusedError) else
+                        'network connection failure')
+            raise GatewayError(f'{category}; no usable HTTP response. Check network, proxy and CA configuration',
                                502, 'upstream_connection_error') from None
 
     def authorization(self, url, body, headers, allowed):

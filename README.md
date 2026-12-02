@@ -116,3 +116,5 @@ W3 登录沿用 Provider 的授权、轮询、用户验证和刷新端点；构�
 模型目录路径使用实机确认的 `/chat/modles?checkUserPermission=TRUE`（服务端就是这个拼写），包括自动区域探测。密码登录新增流程尚待内网验证；浏览器登录仍使用已修正的 `redirectUrl`。
 
 启动时会逐行显示真实模型 ID、上游报告的上下文/输入/输出 token 上限和各客户端完整 base URL。上游未报告的限制显示未知，不猜测默认长度；`/v1/models` 同时保留这些扩展元数据，但客户端不一定自动读取。API key 必须填写配置中的 `gateway_key`，不能随便填。VS Code 的静态提示/工具超预算错误可能发生在发请求前：应核对客户端上下文和输出预留，减少不必要的 MCP 工具，并用新会话重试。
+
+自动选区排障：终端会打印 `W3 [region:yellow]` / `W3 [region:green]` 的探测地址、错误类别和状态。`upstream_error` 的 HTTP 状态来自上游；`upstream_connection_error` 的 502 是网关生成的状态，后面的描述区分 DNS、TLS、超时和连接失败。全部探测失败时会明确提示推理请求尚未发送。无需在 VS Code 查找完整错误正文，也不打印认证头或请求正文。

@@ -184,21 +184,29 @@ class W3Session:
             if self.selected_region:
                 return INFERENCE_HOSTS[self.selected_region]
             failures = []
+            log = logging.getLogger(__name__)
+            path = '/chat/modles?checkUserPermission=TRUE'
             for region, host in INFERENCE_HOSTS.items():
                 headers = self.headers(region=region)
+                log.info('W3 [region:%s] probing GET %s%s (timeout=5s)', region, host, path)
                 try:
-                    payload = self.transport.json(host + '/chat/modles?checkUserPermission=TRUE',
+                    payload = self.transport.json(host + path,
                                                   headers=headers, timeout=5)
                     self.catalog(payload)  # A reachable HTML/error page is not a successful probe.
                 except GatewayError as error:
                     failures.append(f'{region}: {error.code} (HTTP {error.status})')
+                    log.warning('W3 [region:%s] probe failed: %s (status=%s): %s',
+                                region, error.code, error.status, str(error))
                     continue
-                except (OSError, ValueError):
+                except (OSError, ValueError) as error:
                     failures.append(f'{region}: invalid response or network timeout')
+                    log.warning('W3 [region:%s] probe failed: %s (network/read/parse error; no usable catalog)',
+                                region, type(error).__name__)
                     continue
                 self.selected_region = region
                 logging.getLogger(__name__).info('Selected CodeAgent service: %s', region)
                 return host
+            log.warning('W3 [region] all probes failed; inference was NOT sent. %s', '; '.join(failures))
             raise GatewayError('Cannot automatically select a CodeAgent service. Check company network/VPN, '
                                'permissions and certificates. ' + '; '.join(failures), 502, 'region_detection_failed')
 
