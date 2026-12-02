@@ -1,6 +1,7 @@
 """Outbound HTTP and the built-in CodeAgent service."""
 import json
 import http.cookiejar
+import http.client
 import ssl
 import socket
 import urllib.error
@@ -12,6 +13,7 @@ from .diagnostics import token_error_summary
 from .streaming import read_events
 from .defaults import w3_config
 from .w3 import W3Session
+from .lifecycle import current_control
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -19,12 +21,50 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+class CancellableConnection:
+    def connect(self):
+        control = current_control()
+        if control:
+            control.check()
+        super().connect()
+        if control:
+            try:
+                control.track(self.sock)
+            except ConnectionAbortedError:
+                self.close()
+                raise
+
+    def send(self, data):
+        control = current_control()
+        if control:
+            control.check()
+        return super().send(data)
+
+
+class HTTPConnection(CancellableConnection, http.client.HTTPConnection):
+    pass
+
+
+class HTTPSConnection(CancellableConnection, http.client.HTTPSConnection):
+    pass
+
+
+class HTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, request):
+        return self.do_open(HTTPConnection, request)
+
+
+class HTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, request):
+        return self.do_open(HTTPSConnection, request, context=self._context)
+
+
 class Transport:
     def __init__(self, config):
         context = self.tls = ssl.create_default_context(cafile=config.get('ca_file'))
         self.environment_proxy = config.get('environment_proxy', False)
         self.cookies = http.cookiejar.CookieJar()
-        handlers = [NoRedirect(), urllib.request.HTTPCookieProcessor(self.cookies), urllib.request.HTTPSHandler(context=context)]
+        handlers = [NoRedirect(), urllib.request.HTTPCookieProcessor(self.cookies), HTTPHandler(), HTTPSHandler(context=context)]
         if not config.get('environment_proxy', False):
             handlers.append(urllib.request.ProxyHandler({}))
         self.opener = urllib.request.build_opener(*handlers)
@@ -32,6 +72,9 @@ class Transport:
         require(isinstance(self.timeout, (float, int)) and 0 < self.timeout <= 1800, 'timeout must be 1..1800 seconds')
 
     def open(self, url, body=None, headers=None, timeout=None):
+        control = current_control()
+        if control:
+            control.check()
         parsed = urlsplit(url)
         require(parsed.scheme in ('https', 'http') and parsed.hostname and not parsed.username and not parsed.password,
                 'Invalid configured endpoint URL')
@@ -77,7 +120,7 @@ class Transport:
                     for name in ('Cookie', 'Authorization', 'X-auth-token'):
                         redirected.remove_header(name)
                 return redirected
-        handlers = [Redirect(), urllib.request.HTTPSHandler(context=self.tls),
+        handlers = [Redirect(), HTTPHandler(), HTTPSHandler(context=self.tls),
                     urllib.request.HTTPCookieProcessor(self.cookies)]
         if not self.environment_proxy:
             handlers.append(urllib.request.ProxyHandler({}))

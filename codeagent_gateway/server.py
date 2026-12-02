@@ -1,6 +1,9 @@
 """Loopback-only HTTP gateway with a shared backend and no agent loop."""
 import json
 import logging
+import queue
+import select
+import socket
 import threading
 import time
 import uuid
@@ -10,8 +13,7 @@ from urllib.parse import urlsplit
 from .console import error_text
 from .errors import GatewayError
 from .protocols import parse_request
-from .streaming import Output
-from .chat import is_stream, stream_chunks, read_completion, completion_chunks
+from .lifecycle import ResponsePump
 
 LOG = logging.getLogger('codeagent_gateway')
 ROUTES = {'/v1/chat/completions': 'chat', '/v1/messages': 'messages', '/v1/responses': 'responses'}
@@ -21,6 +23,9 @@ MAX_BODY = 8 * 1024 * 1024
 def make_server(backend, key=None, port=8787, max_concurrent=3):
     # Legacy key argument is ignored; loopback clients may use any key or none.
     slots = threading.BoundedSemaphore(max_concurrent)
+    request_timeout = getattr(backend, 'config', {}).get('request_timeout', 600)
+    if type(request_timeout) not in (int, float) or not 0 < request_timeout <= 86400:
+        raise GatewayError('request_timeout 应为 0–86400 秒之间的正数')
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.1'
@@ -80,7 +85,7 @@ def make_server(backend, key=None, port=8787, max_concurrent=3):
             protocol = ROUTES.get(path)
             started = time.monotonic()
             LOG.info('[%s] 收到请求 POST %s', self.request_id, path if protocol else '<unsupported route>')
-            acquired, streaming, response = False, False, None
+            acquired, streaming, pump = False, False, None
             try:
                 if protocol is None:
                     raise GatewayError('Endpoint not supported', 404, 'not_found_error')
@@ -104,65 +109,60 @@ def make_server(backend, key=None, port=8787, max_concurrent=3):
                 acquired = slots.acquire(blocking=False)
                 if not acquired:
                     raise GatewayError('Gateway concurrency limit reached; retry later', 429, 'rate_limit_error')
-                self.stage('preparing upstream request (model lookup / region / session); waiting for upstream headers')
-                response = backend.open_completion(request)
-                self.stage('upstream headers received; waiting for response body')
-                if protocol == 'chat':
-                    count = request.body.get('n') or 1
-                    if not request.stream:
-                        self.stage('reading complete upstream response (non-streaming client)')
-                        self.respond(200, read_completion(response, count))
+                pump = ResponsePump(backend, request, slots.release)
+                acquired = False  # Worker releases the slot only after its upstream I/O has stopped.
+                waiting_since = time.monotonic()
+                last_notice = waiting_since
+                last_write = waiting_since
+                while True:
+                    now = time.monotonic()
+                    if now - started >= request_timeout:
+                        raise GatewayError('请求等待超过总时限，请稍后重试', 504, 'request_timeout')
+                    # Check only after consuming the entire request body. Never consume client bytes.
+                    readable, _, _ = select.select([self.connection], [], [], 0)
+                    if readable and self.connection.recv(1, socket.MSG_PEEK) == b'':
+                        raise ConnectionAbortedError('Client disconnected')
+                    try:
+                        kind, value = pump.queue.get(timeout=0.25)
+                    except queue.Empty:
+                        if now - last_notice >= 30:
+                            LOG.info('[%s] 正在等待上游响应 | 已等待 %.0fs', self.request_id, now - waiting_since)
+                            last_notice = now
+                        if streaming and now - last_write >= 15:
+                            self.wfile.write(b': keep-alive\n\n')
+                            self.wfile.flush()
+                            last_write = now
+                        continue
+                    waiting_since = last_notice = time.monotonic()
+                    if kind == 'error':
+                        raise value
+                    if kind == 'done':
                         LOG.info('[%s] 完成 | 模型=%r | %.2fs', self.request_id, request.model, time.monotonic() - started)
-                        return
-                    if is_stream(response):
-                        source = stream_chunks(response, count)
-                    else:
-                        full = read_completion(response, count)
-                        source = completion_chunks(full, (request.body.get('stream_options') or {}).get('include_usage', False))
-                    first = next(source, None)
-                    if first is None:
-                        raise GatewayError('Upstream returned an empty stream', 502, 'upstream_error')
-                    self.stage('first upstream event received; streaming to client')
-                    self.send_response(200)
-                    self.send_header('Content-Type', 'text/event-stream')
-                    self.send_header('Cache-Control', 'no-cache')
-                    self.send_header('Connection', 'close')
-                    self.end_headers()
-                    self.close_connection = True
-                    streaming = True
-                    self.sse(None, first)
-                    for event in source:
-                        self.sse(None, event)
-                    self.wfile.write(b'data: [DONE]\n\n')
-                    self.wfile.flush()
-                    LOG.info('[%s] 完成 | 模型=%r | %.2fs', self.request_id, request.model, time.monotonic() - started)
-                    return
-                source = backend.events(response)
-                first = next(source, None)
-                if first is None:
-                    raise GatewayError('Upstream returned an empty stream', 502, 'upstream_error')
-                self.stage('first upstream event received; converting response')
-                def chunks():
-                    yield first
-                    yield from source
-                output = Output(request)
-                if request.stream:
-                    self.send_response(200)
-                    self.send_header('Content-Type', 'text/event-stream')
-                    self.send_header('Cache-Control', 'no-cache')
-                    self.send_header('Connection', 'close')
-                    self.end_headers()
-                    self.close_connection = True
-                    streaming = True
-                for kind, event in output.events(chunks()):
-                    if streaming:
-                        self.sse(kind, event)
-                if not streaming:
-                    self.respond(200, output.result)
-                LOG.info('[%s] 完成 | 模型=%r | %.2fs', self.request_id, request.model, time.monotonic() - started)
+                        break
+                    if kind == 'json':
+                        self.respond(200, value)
+                    elif kind == 'event':
+                        if not streaming:
+                            self.send_response(200)
+                            self.send_header('Content-Type', 'text/event-stream')
+                            self.send_header('Cache-Control', 'no-cache')
+                            self.send_header('Connection', 'close')
+                            self.end_headers()
+                            self.close_connection = True
+                            streaming = True
+                        self.sse(*value)
+                    elif kind == 'chat_done':
+                        self.wfile.write(b'data: [DONE]\n\n')
+                        self.wfile.flush()
+                    last_write = time.monotonic()
+                    if kind in ('json', 'chat_done'):
+                        LOG.info('[%s] 完成 | 模型=%r | %.2fs', self.request_id, request.model, time.monotonic() - started)
+                        break
             except (ConnectionError, TimeoutError):
                 LOG.warning('[%s] 客户端已断开或请求超时 | %.2fs', self.request_id, time.monotonic() - started)
             except Exception as exc:
+                if pump is not None:
+                    pump.control.cancel()
                 error = exc if isinstance(exc, GatewayError) else GatewayError('Unexpected gateway error', 500, 'internal_error')
                 LOG.error('[%s] HTTP %s | %s | %.2fs', self.request_id, error.status, error_text(error), time.monotonic() - started)
                 try:
@@ -173,8 +173,8 @@ def make_server(backend, key=None, port=8787, max_concurrent=3):
                 except (ConnectionError, TimeoutError):
                     pass
             finally:
-                if response is not None:
-                    response.close()
+                if pump is not None:
+                    pump.control.cancel()
                 if acquired:
                     slots.release()
                 self.close_connection = True
