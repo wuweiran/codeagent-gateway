@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch, MagicMock
 from urllib.parse import parse_qs, urlsplit
 from concurrent.futures import ThreadPoolExecutor
 
@@ -108,36 +108,40 @@ class W3Tests(unittest.TestCase):
 
     def test_auto_fallback_and_cache(self):
         from codeagent_gateway.defaults import INFERENCE_HOSTS
-        session, transport = self.auto_session([{'error': 'unavailable'}, {'data': []}])
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            hosts = list(pool.map(lambda _: session.inference_base(), range(8)))
+        session, transport = self.auto_session([])
+        with patch('codeagent_gateway.w3.socket.create_connection', side_effect=[TimeoutError(), MagicMock()]) as connect:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                hosts = list(pool.map(lambda _: session.inference_base(), range(8)))
+            self.assertEqual(connect.call_count, 2)
         self.assertEqual(hosts, [INFERENCE_HOSTS['green']] * 8)
-        self.assertEqual(len(transport.calls), 2)
-        self.assertEqual(transport.calls[0][2]['area'], 'yellow')
-        self.assertEqual(transport.calls[1][2]['area'], 'green')
+        self.assertEqual(transport.calls, [])
         self.assertEqual(session.headers()['area'], 'green')
 
     def test_auto_network_timeout_tries_next_service(self):
-        session, transport = self.auto_session([TimeoutError(), {'data': []}])
-        self.assertTrue(session.inference_base())
+        session, transport = self.auto_session([])
+        with patch('codeagent_gateway.w3.socket.create_connection', side_effect=[TimeoutError(), MagicMock()]) as connect:
+            self.assertTrue(session.inference_base())
+            self.assertEqual(connect.call_args.kwargs['timeout'], 2)
         self.assertEqual(session.selected_region, 'green')
-        self.assertEqual(len(transport.calls), 2)
+        self.assertEqual(transport.calls, [])
 
     def test_auto_all_fail_does_not_cache_or_guess(self):
-        session, transport = self.auto_session([{'data': 'invalid'}, {'error': 'denied'}, {'data': []}])
-        with self.assertRaises(GatewayError) as error:
-            session.inference_base()
-        self.assertEqual(error.exception.code, 'region_detection_failed')
-        self.assertIsNone(session.selected_region)
-        self.assertTrue(session.inference_base())
-        self.assertEqual(len(transport.calls), 3)
+        session, transport = self.auto_session([])
+        with patch('codeagent_gateway.w3.socket.create_connection', side_effect=[TimeoutError(), OSError(), MagicMock()]):
+            with self.assertRaises(GatewayError) as error:
+                session.inference_base()
+            self.assertEqual(error.exception.code, 'region_detection_failed')
+            self.assertIsNone(session.selected_region)
+            self.assertTrue(session.inference_base())
+        self.assertEqual(transport.calls, [])
 
-    def test_model_directory_does_not_require_region_probe(self):
+    def test_model_directory_uses_selected_region(self):
         session, transport = self.auto_session([{'data': [{'modelId': 'actual'}]}])
-        self.assertEqual(session.models(), {'data': [{'id': 'actual'}]})
+        with patch('codeagent_gateway.w3.socket.create_connection', return_value=MagicMock()):
+            self.assertEqual(session.models(), {'data': [{'id': 'actual'}]})
         self.assertEqual(len(transport.calls), 1)
         self.assertTrue(transport.calls[0][0].startswith(session.config['api_base']))
-        self.assertEqual(transport.calls[0][2]['area'], '')
+        self.assertEqual(transport.calls[0][2]['area'], 'yellow')
 
     def test_manual_region_skips_probe(self):
         session = W3Session(self.cfg, self.path, FakeTransport([]))

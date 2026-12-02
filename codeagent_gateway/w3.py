@@ -5,6 +5,7 @@ import json
 import math
 import logging
 import os
+import socket
 import threading
 import time
 import uuid
@@ -179,39 +180,39 @@ class W3Session:
 
     def inference_base(self):
         if self.config['region'] != 'auto':
+            self.selected_region = self.config['region']
             return self.config['inference_base']
         with self.route_lock:
             if self.selected_region:
                 return INFERENCE_HOSTS[self.selected_region]
             failures = []
             log = logging.getLogger(__name__)
-            path = '/chat/modles?checkUserPermission=TRUE'
             for region, host in INFERENCE_HOSTS.items():
-                headers = self.headers(region=region)
-                log.info('W3 [region:%s] probing GET %s%s (timeout=5s)', region, host, path)
+                parsed = urlsplit(host)
+                port = parsed.port or (443 if parsed.scheme == 'https' else 80)
+                log.info('W3 [region:%s] probing TCP %s:%s (timeout=2s)', region, parsed.hostname, port)
                 try:
-                    payload = self.transport.json(host + path,
-                                                  headers=headers, timeout=5)
-                    self.catalog(payload)  # A reachable HTML/error page is not a successful probe.
-                except GatewayError as error:
-                    failures.append(f'{region}: {error.code} (HTTP {error.status})')
-                    log.warning('W3 [region:%s] probe failed: %s (status=%s): %s',
-                                region, error.code, error.status, str(error))
-                    continue
-                except (OSError, ValueError) as error:
-                    failures.append(f'{region}: invalid response or network timeout')
-                    log.warning('W3 [region:%s] probe failed: %s (network/read/parse error; no usable catalog)',
-                                region, type(error).__name__)
+                    with socket.create_connection((parsed.hostname, port), timeout=2):
+                        pass
+                except OSError as error:
+                    category = ('DNS lookup failure' if isinstance(error, socket.gaierror) else
+                                'network timeout' if isinstance(error, TimeoutError) else
+                                'connection refused' if isinstance(error, ConnectionRefusedError) else
+                                'TCP connection failure')
+                    failures.append(f'{region}: {category}')
+                    log.warning('W3 [region:%s] TCP probe failed: %s', region, category)
                     continue
                 self.selected_region = region
                 logging.getLogger(__name__).info('Selected CodeAgent service: %s', region)
                 return host
             log.warning('W3 [region] all probes failed; inference was NOT sent. %s', '; '.join(failures))
             raise GatewayError('Cannot automatically select a CodeAgent service. Check company network/VPN, '
-                               'permissions and certificates. ' + '; '.join(failures), 502, 'region_detection_failed')
+                               'and connectivity to the configured inference hosts. ' + '; '.join(failures), 502, 'region_detection_failed')
 
     def headers(self, region=None):
         session = self.access()
+        if region is None:
+            self.inference_base()
         version = self.config.get('client_version', '1.2615.01')
         return {'x-auth-token': session['access_token'], 'x-agent-user-account': session['account'],
                 'department': session.get('department', ''), 'x-agent-user-department': session.get('department', ''),
