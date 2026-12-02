@@ -84,6 +84,12 @@ class Output:
                 'usage': {'input_tokens': self.usage['prompt_tokens'], 'output_tokens': self.usage['completion_tokens']}}
 
     def events(self, upstream):
+        if self.request.protocol == 'messages':
+            from .messages import MessagesOutput
+            output = MessagesOutput(self.request)
+            yield from output.events(upstream)
+            self.result = output.result
+            return
         protocol = self.request.protocol
         if protocol == 'responses':
             yield self.event('response.created', response=self.response([], 'in_progress'))

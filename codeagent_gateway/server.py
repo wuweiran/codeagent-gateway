@@ -14,6 +14,7 @@ from .console import error_text
 from .errors import GatewayError
 from .protocols import parse_request
 from .lifecycle import ResponsePump
+from .messages import error_body
 
 LOG = logging.getLogger('codeagent_gateway')
 ROUTES = {'/v1/chat/completions': 'chat', '/v1/messages': 'messages', '/v1/responses': 'responses'}
@@ -58,6 +59,8 @@ def make_server(backend, key=None, port=8787, max_concurrent=3):
             self.stage('HTTP %s response sent', status)
 
         def failure(self, error):
+            if urlsplit(self.path).path == '/v1/messages':
+                return self.respond(error.status, error_body(error), headers=error.headers)
             self.respond(error.status, {'type': 'error', 'error': {'type': error.code, 'message': str(error), 'code': error.code, 'param': None}}, headers=error.headers)
 
         def do_GET(self):
@@ -167,7 +170,8 @@ def make_server(backend, key=None, port=8787, max_concurrent=3):
                 LOG.error('[%s] HTTP %s | %s | %.2fs', self.request_id, error.status, error_text(error), time.monotonic() - started)
                 try:
                     if streaming:
-                        self.sse(None if protocol == 'chat' else 'error', {'type': 'error', 'error': {'type': error.code, 'message': str(error), 'code': error.code, 'param': None}})
+                        self.sse(None if protocol == 'chat' else 'error', error_body(error) if protocol == 'messages' else
+                                 {'type': 'error', 'error': {'type': error.code, 'message': str(error), 'code': error.code, 'param': None}})
                     else:
                         self.failure(error)
                 except (ConnectionError, TimeoutError):

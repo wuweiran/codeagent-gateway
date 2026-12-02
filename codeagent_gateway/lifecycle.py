@@ -55,7 +55,7 @@ class ResponsePump:
 
     def run(self, backend, request, release):
         from .chat import is_stream, stream_chunks, read_completion, completion_chunks
-        from .streaming import Output
+        from .streaming import Output, read_events
         response = None
         _local.control = self.control
         try:
@@ -74,7 +74,7 @@ class ResponsePump:
                         self.put('event', (None, event))
                     self.put('chat_done', None)
             else:
-                source = backend.events(response)
+                source = read_events(response, require_done=True) if request.protocol == 'messages' else backend.events(response)
                 first = next(source, None)
                 if first is None:
                     raise GatewayError('Upstream returned an empty stream', 502, 'upstream_error')
@@ -89,6 +89,8 @@ class ResponsePump:
                     self.put('json', output.result)
             self.put('done', None)
         except Exception as error:
+            if request.protocol == 'messages' and isinstance(error, (ValueError, TypeError, KeyError, AttributeError)):
+                error = GatewayError('Malformed upstream Messages conversion input', 502, 'upstream_protocol_error')
             if not self.control.cancelled.is_set():
                 try:
                     self.put('error', error)

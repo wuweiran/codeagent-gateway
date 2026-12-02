@@ -66,14 +66,31 @@ python -m codeagent_gateway start
 
 **边界：** 当前没有 Chat Completions 的存储/查询/修改/删除功能，`store:true` 明确拒绝；不提供文件上传、音频生成等独立 OpenAI 服务端端点。引用文件 ID 需要上游认识该 ID。请求体限制 8 MiB，Chat 响应限制 32 MiB，SSE 单行 1 MiB/事件 2 MiB；客户端请求暂不支持 Transfer-Encoding: chunked。上游不提供 usage 时不伪造 token 计数。不保证内部模型支持图片、音频、结构化输出、多个候选或全部参数；不支持时由上游报错，不静默删除参数或降级。
 
-## Messages / Responses 当前边界
+## Messages 当前支持与边界
 
-这两种接口本轮不扩展能力：仍为文本/函数工具子集，工具参数收齐并验证为 JSON 对象后返回，W3 推理关闭 thinking。
+`/v1/messages` 使用独立适配器，支持文本、多轮函数工具调用、流式和非流式返回：
 
-- Responses custom tools 通过 `{ "input": "..." }` 函数参数转换，不实现 grammar 约束。
-- Responses 无状态；发送完整历史，使用 `store:false`。不支持 previous_response_id、后台任务、压缩端点或 WebSocket。
-- 暂不支持图片、扩展推理内容、Computer Use、服务端内置工具或 Messages token-counting；客户端自动压缩及 beta 功能未验收。
-- 上游未提供用量时，这两个适配器仍返回 0；不代表实际无消耗。
+- 转换独立 system、文本块、tool_use 与 tool_result；工具结果保留调用 ID，检查结果是否完整配对、是否重复。失败工具结果附加明确错误标记。仅支持文本工具结果，不把图片静默替换成占位文字。
+- 支持 tool_choice 的 auto / any / none / tool，以及 disable_parallel_tool_use。工具 strict 字段透传；是否执行严格约束由上游决定。
+- 文本实时转为 Messages 内容块事件。工具分片按调用索引收集，支持多个调用交错、名称分片及末块同时包含内容和结束原因。所有工具参数完整验证为 JSON 对象后，再按调用首次出现顺序逐块输出；参数分片被保留，但不是实时工具参数流。不会用空对象替代无效 JSON。
+- 上游流必须有结束原因和 `[DONE]`；工具缺少 ID、ID 冲突、工具未知、JSON 无效或连接中断时明确报错，不补成功 message_stop。长度截断以 max_tokens 结束，丢弃潜在不完整的工具调用。content_filter / refusal 暂以明确错误返回，不伪装成正常回答。
+- 流式请求向上游请求 usage，使用最终用量更新 message_delta。初始 message_start 使用 0 占位；若上游最终仍未提供某个用量字段，保留 0 并输出调试说明，不代表实际零消耗。尚无可靠的内部模型 token 计数器。
+- HTTP 与流内错误使用 Anthropic error 对象类型。上游 HTTP 状态保留，模型请求始终由本机客户端驱动，网关不执行工具。
+
+当前不支持图片、thinking、服务端内置工具、延迟工具、context_management、结构化 output_config/output_format 和 top_k，收到相关请求会明确拒绝。cache_control 仅作为缓存提示忽略，不承诺缓存效果；metadata 不发往推理服务。stop_sequences 会转发，但上游只返回 stop 时无法确定匹配的是哪条停止序列，因此不伪造 stop_sequence。缺少 max_tokens 时暂兼容旧客户端使用默认 4096。
+
+`/v1/messages/count_tokens` 尚未提供；Claude Code 自动压缩、beta 功能及完整实机流程仍需后续验收。本轮不声称完整 Anthropic API 兼容。
+
+实现参考：[Anthropic 流式规范](https://platform.claude.com/docs/en/build-with-claude/streaming)、[LiteLLM Messages adapters](https://github.com/BerriAI/litellm/tree/main/litellm/llms/anthropic/messages/adapters)。参考协议和边界处理思路，未复制或引入第三方实现及运行依赖。
+
+## Responses 当前边界
+
+Responses 本轮不扩展：仍为文本/函数工具子集，工具参数收齐并验证为 JSON 对象后返回，W3 推理关闭 thinking。
+
+- custom tools 通过 `{ "input": "..." }` 函数参数转换，不实现 grammar 约束。
+- 无状态；发送完整历史，使用 `store:false`。不支持 previous_response_id、后台任务、压缩端点或 WebSocket。
+- 暂不支持图片、扩展推理内容、Computer Use、服务端内置工具；客户端自动压缩及 beta 功能未验收。
+- 上游未提供用量时返回 0；不代表实际无消耗。
 
 三个推理接口共用取消与等待处理：
 
