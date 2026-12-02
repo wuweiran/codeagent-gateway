@@ -7,6 +7,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
+from .console import error_text
 from .errors import GatewayError
 from .protocols import parse_request
 from .streaming import Output
@@ -28,7 +29,7 @@ def make_server(backend, key=None, port=8787, max_concurrent=3):
             pass  # Do not log headers, query strings, prompts or raw upstream errors.
 
         def stage(self, message, *args):
-            LOG.info('[%s] ' + message, self.request_id, *args)
+            LOG.debug('[%s] ' + message, self.request_id, *args)
 
         def setup(self):
             super().setup()
@@ -78,7 +79,7 @@ def make_server(backend, key=None, port=8787, max_concurrent=3):
             path = urlsplit(self.path).path
             protocol = ROUTES.get(path)
             started = time.monotonic()
-            self.stage('received POST %s', path if protocol else '<unsupported route>')
+            LOG.info('[%s] 收到请求 POST %s', self.request_id, path if protocol else '<unsupported route>')
             acquired, streaming, response = False, False, None
             try:
                 if protocol is None:
@@ -111,7 +112,7 @@ def make_server(backend, key=None, port=8787, max_concurrent=3):
                     if not request.stream:
                         self.stage('reading complete upstream response (non-streaming client)')
                         self.respond(200, read_completion(response, count))
-                        self.stage('%s completed in %.2fs', path, time.monotonic() - started)
+                        LOG.info('[%s] 完成 | 模型=%r | %.2fs', self.request_id, request.model, time.monotonic() - started)
                         return
                     if is_stream(response):
                         source = stream_chunks(response, count)
@@ -134,7 +135,7 @@ def make_server(backend, key=None, port=8787, max_concurrent=3):
                         self.sse(None, event)
                     self.wfile.write(b'data: [DONE]\n\n')
                     self.wfile.flush()
-                    self.stage('%s completed in %.2fs', path, time.monotonic() - started)
+                    LOG.info('[%s] 完成 | 模型=%r | %.2fs', self.request_id, request.model, time.monotonic() - started)
                     return
                 source = backend.events(response)
                 first = next(source, None)
@@ -158,12 +159,12 @@ def make_server(backend, key=None, port=8787, max_concurrent=3):
                         self.sse(kind, event)
                 if not streaming:
                     self.respond(200, output.result)
-                self.stage('%s completed in %.2fs', path, time.monotonic() - started)
+                LOG.info('[%s] 完成 | 模型=%r | %.2fs', self.request_id, request.model, time.monotonic() - started)
             except (ConnectionError, TimeoutError):
-                self.stage('%s client disconnected or timed out', path if protocol else 'unknown')
+                LOG.warning('[%s] 客户端已断开或请求超时 | %.2fs', self.request_id, time.monotonic() - started)
             except Exception as exc:
                 error = exc if isinstance(exc, GatewayError) else GatewayError('Unexpected gateway error', 500, 'internal_error')
-                LOG.warning('[%s] %s failed: %s (HTTP %s)', self.request_id, path if protocol else 'unknown', error.code, error.status)
+                LOG.error('[%s] HTTP %s | %s | %.2fs', self.request_id, error.status, error_text(error), time.monotonic() - started)
                 try:
                     if streaming:
                         self.sse(None if protocol == 'chat' else 'error', {'type': 'error', 'error': {'type': error.code, 'message': str(error), 'code': error.code, 'param': None}})

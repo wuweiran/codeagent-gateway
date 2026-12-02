@@ -2,10 +2,10 @@
 import argparse
 import json
 import getpass
-import logging
 import os
 from pathlib import Path
 
+from .console import configure_logging, status, styled, error_text
 from .backend import Backend
 from .defaults import INFERENCE_HOSTS
 from .errors import GatewayError
@@ -14,7 +14,7 @@ from .server import make_server
 
 def initialize(path, region='auto'):
     if region not in ('auto', *INFERENCE_HOSTS):
-        raise GatewayError('Choose --region auto, yellow or green')
+        raise GatewayError('--region 可选值为 auto、yellow 或 green')
     value = {'region': region,
              'port': 8787, 'timeout': 120, 'max_concurrent': 3}
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -26,37 +26,39 @@ def initialize(path, region='auto'):
 
 
 def prompt_login(backend, account=None):
-    account = account or input('W3 account: ').strip()
-    password = getpass.getpass('W3 password (Enter for browser login): ')
+    account = account or input('W3 账号：').strip()
+    password = getpass.getpass('W3 密码（直接回车使用浏览器登录）：')
     try:
         backend.w3.login(account, password=password)
     finally:
         password = None
-    print('Login verified. Session saved locally; no password is stored.')
+    status('登录成功', '登录状态已保存在本机，不保存密码。', '32')
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description='Local CodeAgent API gateway; no GUI or agent runtime')
-    parser.add_argument('--config', type=Path, default=Path('gateway.json'), help='Config file (default: ./gateway.json)')
+    parser = argparse.ArgumentParser(description='CodeAgent 本地 API 网关')
+    parser.add_argument('--config', type=Path, default=Path('gateway.json'), help='配置文件（默认：./gateway.json）')
     commands = parser.add_subparsers(dest='command', required=True)
-    init = commands.add_parser('init', help='Create configuration without overwriting existing files')
-    init.add_argument('--region', default='auto', choices=('auto', *INFERENCE_HOSTS), help='Normally detected automatically; override for troubleshooting')
-    start = commands.add_parser('start', help='Initialize, log in if needed, and start the gateway')
-    start.add_argument('--account', help='W3 account; prompted when login is needed')
-    login = commands.add_parser('login', help='Log in with a password, or leave it blank for browser login')
-    login.add_argument('--account', help='W3 account; prompted if omitted')
-    commands.add_parser('models', help='List available models')
-    commands.add_parser('serve', help='Start the loopback-only API gateway')
+    init = commands.add_parser('init', help='创建配置，不覆盖已有文件')
+    init.add_argument('--region', default='auto', choices=('auto', *INFERENCE_HOSTS), help='默认自动选择，仅排障时需要指定')
+    start = commands.add_parser('start', help='一键启动：自动创建配置、按需登录并启动服务')
+    start.add_argument('--account', help='W3 账号；需要登录时会提示输入')
+    login = commands.add_parser('login', help='密码登录；密码留空使用浏览器登录')
+    login.add_argument('--account', help='W3 账号；省略时提示输入')
+    commands.add_parser('models', help='列出可用模型（JSON）')
+    commands.add_parser('serve', help='启动本机 API 服务')
+    for command in commands.choices.values():
+        command.add_argument('--debug', action='store_true', help='显示连接、路由和上游请求的详细排障日志')
     args = parser.parse_args(argv)
-    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s', datefmt='%H:%M:%S')
+    configure_logging(args.debug)
     try:
         if args.command == 'init':
             initialize(args.config, args.region)
-            print(f'Created {args.config}. Next: run login.')
+            status('已创建', f'{args.config}。下一步：codeagent-gateway start')
             return 0
         if args.command == 'start' and not args.config.exists():
             initialize(args.config)
-            print(f'Created {args.config}.')
+            status('已创建', str(args.config))
         config = json.loads(args.config.read_text(encoding='utf-8'))
         backend = Backend(config, args.config.resolve().parent)
         if args.command == 'login':
@@ -80,31 +82,35 @@ def main(argv=None):
                 prompt_login(backend, args.account)
                 catalog = backend.discover()['data']
             if not catalog:
-                raise GatewayError('No models available for this account; check CodeAgent permissions')
-            print(f'{len(catalog)} models available (exact IDs):')
+                raise GatewayError('当前账号没有可用模型，请检查 CodeAgent 模型权限')
+            print('\n' + styled(f'可用模型（{len(catalog)} 个，以下为真实 ID）', '1'))
             for model in catalog:
-                limits = ', '.join(f'{key}={model[key]}' for key in ('context_window', 'max_input_tokens', 'max_output_tokens') if key in model)
-                print(f'  {model["id"]}  [{limits or "token limits not reported by upstream"}]')
+                limits = ', '.join(f'{dict(context_window="上下文", max_input_tokens="输入", max_output_tokens="输出")[key]}: {model[key]:,}' for key in ('context_window', 'max_input_tokens', 'max_output_tokens') if key in model)
+                print(f'  {model["id"]}  [{limits or "上游未报告 token 上限"}]')
             port, concurrency = config.get('port', 8787), config.get('max_concurrent', 3)
             if type(port) is not int or not 1024 <= port <= 65535 or type(concurrency) is not int or not 1 <= concurrency <= 32:
-                raise GatewayError('port must be 1024..65535 and max_concurrent 1..32')
+                raise GatewayError('port 应为 1024–65535，max_concurrent 应为 1–32')
             with make_server(backend, port=port, max_concurrent=concurrency) as server:
                 base = f'http://127.0.0.1:{server.server_port}'
-                print(f'VS Code / Chat Completions base URL: {base}/v1')
-                print(f'Codex / Responses base URL: {base}/v1')
-                print(f'Claude Code / Messages base URL: {base}')
-                print(f'Chat Completions endpoint: {base}/v1/chat/completions')
-                print(f'Responses endpoint: {base}/v1/responses')
-                print(f'Messages endpoint: {base}/v1/messages')
-                print(f'Model list: {base}/v1/models')
-                print('API key: any value is accepted (for example: local); may also be omitted.')
-                print('Messages/Responses client compatibility is still experimental. Ctrl+C stops the server.', flush=True)
+                print('\n' + styled('CodeAgent Gateway', '1'))
+                status('服务就绪', base, '32')
+                print('\n客户端配置地址（Base URL）')
+                print(f'  VS Code / OpenAI     {base}/v1')
+                print(f'  Codex                {base}/v1  （实验性支持）')
+                print(f'  Claude Code          {base}  （实验性支持）')
+                print('\n完整 API 地址')
+                for label, route in (('Chat Completions', 'chat/completions'), ('Responses', 'responses'),
+                                     ('Messages', 'messages'), ('Models', 'models')):
+                    print(f'  {label:<21}{base}/v1/{route}')
+                print('\nAPI key：填写 local 即可，也接受其他任意值。')
+                print('按 Ctrl+C 停止。排障时使用 start --debug。\n', flush=True)
                 server.serve_forever()
         return 0
     except KeyboardInterrupt:
-        print('\nStopped.')
+        print()
+        status('已停止', '网关已关闭。')
         return 0
     except (GatewayError, OSError, ValueError, KeyError, EOFError) as error:
         # Configuration errors may contain secrets; print only safe explicit errors.
-        print('Error: ' + (str(error) if isinstance(error, GatewayError) else 'Cannot load/write configuration or access the requested file. Check paths and JSON fields.'))
+        status('错误', error_text(error) if isinstance(error, GatewayError) else '无法读取配置或启动网关，请检查配置文件、文件权限及端口占用。', '31')
         return 1

@@ -125,10 +125,10 @@ class W3Session:
         if not authorized:
             if hasattr(self.transport, 'cookies'):
                 self.transport.cookies.clear()
-            announce('Complete W3 login and MFA in your browser. Press Ctrl+C to cancel.')
+            announce('请在浏览器完成 W3 登录和多因素认证，按 Ctrl+C 可取消。')
             if not webbrowser.open(authorize):
-                announce('Open this authorization URL in your browser: ' + authorize)
-        announce('W3 [token]: waiting for browser authorization callback...')
+                announce('请在浏览器打开以下授权地址：' + authorize)
+        announce('正在等待浏览器授权结果…')
         deadline = time.monotonic() + 300
         while time.monotonic() < deadline:
             try:
@@ -144,7 +144,7 @@ class W3Session:
             data = payload.get('data', payload) if isinstance(payload, dict) else None
             if isinstance(data, dict) and data.get('access_token'):
                 session = self.token(payload, account)
-                announce('W3 [verify]: token received; verifying account...')
+                announce('已收到授权，正在验证账号…')
                 try:
                     detail = business_data(self.transport.json(cfg['api_base'].rstrip('/') + '/auth/internal/getUserDetail', {},
                         {'x-auth-token': session['access_token'], 'x-agent-user-account': account}, timeout=15))
@@ -191,7 +191,7 @@ class W3Session:
             for region, host in INFERENCE_HOSTS.items():
                 parsed = urlsplit(host)
                 port = parsed.port or (443 if parsed.scheme == 'https' else 80)
-                log.info('W3 [region:%s] probing TCP %s:%s (timeout=2s)', region, parsed.hostname, port)
+                log.debug('W3 [region:%s] probing TCP %s:%s (timeout=2s)', region, parsed.hostname, port)
                 try:
                     with socket.create_connection((parsed.hostname, port), timeout=2):
                         pass
@@ -201,10 +201,10 @@ class W3Session:
                                 'connection refused' if isinstance(error, ConnectionRefusedError) else
                                 'TCP connection failure')
                     failures.append(f'{region}: {category}')
-                    log.warning('W3 [region:%s] TCP probe failed: %s', region, category)
+                    log.debug('W3 [region:%s] TCP probe failed: %s', region, category)
                     continue
                 self.selected_region = region
-                logging.getLogger(__name__).info('Selected CodeAgent service: %s', region)
+                logging.getLogger(__name__).debug('Selected CodeAgent service: %s', region)
                 return host
             log.warning('W3 [region] all probes failed; inference was NOT sent. %s', '; '.join(failures))
             raise GatewayError('Cannot automatically select a CodeAgent service. Check company network/VPN, '
@@ -282,7 +282,7 @@ class W3Session:
                            for candidate_level, value in candidates if candidate_level == level), candidates[0][1])
         if target == model:
             raise GatewayError('Auto model routes to itself; refresh the model catalog', 502, 'model_route_error')
-        logging.getLogger(__name__).info('W3 [model-route] %r -> %r', model, target)
+        logging.getLogger(__name__).debug('W3 [model-route] %r -> %r', model, target)
         return target
 
     @staticmethod

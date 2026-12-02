@@ -37,7 +37,7 @@ def authorize_password(session, account, password, authorize, announce):
     from .w3 import business_data
     cfg, http = session.config, session.transport
     origin(cfg['login_url'])
-    announce('W3 [password]: checking account login...')
+    announce('正在验证 W3 账号密码…')
     try:
         payload = http.json(cfg['login_url'], {'loginAccount': account, 'uid': account, 'password': password,
                             'encryptedPasswordSwitch': 'off'}, {'Content-Type': 'application/json; charset=UTF-8'}, timeout=15)
@@ -49,7 +49,7 @@ def authorize_password(session, account, password, authorize, announce):
     info = payload.get('accountInfo') or {}
     require(isinstance(info, dict), 'W3 [password] Invalid account information')
     if str(info.get('bifactor', '')).lower() in ('true', '1'):
-        announce('W3 requires MFA; continue in your browser.')
+        announce('需要多因素认证，请在浏览器中继续。')
         return False
     code = payload.get('statusCode')
     require(code in (None, '', 0, '0', 200, '200', 'SUCCESS', 'OK'), 'W3 [password] SSO rejected the account or password')
@@ -59,11 +59,11 @@ def authorize_password(session, account, password, authorize, announce):
     sso = {cookie.name: cookie.value for cookie in http.cookies if cookie.name in ('hwssot', 'hwsso_login')}
     if not sso:
         require(code not in (None, '') or payload.get('success') is True, 'W3 [password] SSO did not confirm login')
-        announce('W3 requires browser authorization; opening your browser.')
+        announce('需要网页授权，正在打开浏览器…')
         return False
     cookie_header = '; '.join(f'{key}={value}' for key, value in sso.items())
     allowed = {origin(cfg[key]) for key in ('auth_base', 'api_base', 'login_url')}
-    announce('W3 [authorize]: completing SSO authorization...')
+    announce('正在完成 W3 单点登录授权…')
     with http.authorization(authorize, None, {'Cookie': cookie_header}, allowed) as response:
         html = response.read(2 * 1024 * 1024 + 1)
         require(len(html) <= 2 * 1024 * 1024, 'W3 authorization page too large')
