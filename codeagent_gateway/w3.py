@@ -87,6 +87,7 @@ class W3Session:
                     f'w3.{key} must be an HTTPS base URL without query parameters')
         require(config.get('region') in ('auto', *INFERENCE_HOSTS), 'Invalid W3 region')
         self.session = None
+        self.routes = {}
 
     def token(self, payload, account):
         data = business_data(payload)
@@ -222,10 +223,70 @@ class W3Session:
 
     def models(self):
         data = self.transport.json(self.config['api_base'].rstrip('/') + '/chat/modles?checkUserPermission=TRUE', headers=self.headers())
-        return self.catalog(data)
+        routes = {}
+        result = self.catalog(data, routes)
+        self.routes = routes
+        return result
 
     @staticmethod
-    def catalog(data):
+    def route_models_of(row):
+        config = row.get('customConfig') or {}
+        if isinstance(config, str):
+            try:
+                config = json.loads(config)
+            except ValueError:
+                config = {}
+        if not isinstance(config, dict):
+            config = {}
+        malformed = False
+        for value in (row.get('route_models'), config.get('route_models')):
+            if value is None or value == '':
+                continue
+            if isinstance(value, str):
+                try:
+                    value = json.loads(value)
+                except ValueError:
+                    malformed = True
+                    continue
+            if not isinstance(value, list):
+                malformed = True
+                continue
+            if value:
+                return value
+        if malformed:
+            raise GatewayError('Invalid route_models format; refresh the model catalog', 502, 'model_route_error')
+        return []
+
+    def resolve_model(self, model):
+        row = self.routes.get(model, {})
+        legacy = row.get('autoRouteTo') if row.get('isAutoRoute') else None
+        if isinstance(legacy, str) and legacy.strip():
+            target = legacy.strip()
+        else:
+            entries = self.route_models_of(row)
+            if not entries:
+                if row.get('isAutoRoute'):
+                    raise GatewayError('Auto model has no target; refresh the model catalog', 502, 'model_route_error')
+                return model
+            candidates = []
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                level = str(entry.get('model_level') or entry.get('modelLevel') or '').strip().lower()
+                target = entry.get('model_id') or entry.get('modelId')
+                if level != 'classifier' and isinstance(target, str) and target.strip():
+                    candidates.append((level, target.strip()))
+            if not candidates:
+                raise GatewayError('Auto model has no usable inference target', 502, 'model_route_error')
+            target = next((value for level in ('large', 'medium', 'small')
+                           for candidate_level, value in candidates if candidate_level == level), candidates[0][1])
+        if target == model:
+            raise GatewayError('Auto model routes to itself; refresh the model catalog', 502, 'model_route_error')
+        logging.getLogger(__name__).info('W3 [model-route] %r -> %r', model, target)
+        return target
+
+    @staticmethod
+    def catalog(data, routes=None):
         rows = business_data(data) if isinstance(data, dict) else data
         if isinstance(rows, dict):
             rows = rows.get('models', rows.get('list'))
@@ -238,6 +299,8 @@ class W3Session:
             model = row if isinstance(row, str) else next((row[k] for k in ('modelId', 'model', 'name', 'id') if row.get(k)), None)
             if isinstance(model, str) and model.strip():
                 item = {'id': model}
+                if routes is not None and isinstance(row, dict):
+                    routes[model] = {key: row[key] for key in ('isAutoRoute', 'autoRouteTo', 'route_models', 'customConfig') if key in row}
                 if isinstance(row, dict):
                     custom = row.get('customConfig', {})
                     if isinstance(custom, str):

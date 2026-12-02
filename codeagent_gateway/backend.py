@@ -135,6 +135,7 @@ class Backend:
             if request.model not in self.catalog:
                 raise GatewayError('Unknown model; refresh /v1/models or run models', 404, 'model_not_found')
             model = request.model
+        model = self.w3.resolve_model(model)
         body = dict(request.body, model=model)
         if request.protocol != 'chat':
             body.setdefault('max_tokens', self.config.get('max_output_tokens', 4096))
