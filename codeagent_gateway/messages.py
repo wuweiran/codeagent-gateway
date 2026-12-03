@@ -68,9 +68,21 @@ def packed(parts):
 
 
 def structured_output(raw, body):
-    config = raw.get('output_config') or {}
-    require(isinstance(config, dict) and not set(config) - {'format'},
-            'Only output_config.format is supported; reasoning effort is not yet supported')
+    config = raw.get('output_config')
+    if config is None:
+        config = {}
+    require(isinstance(config, dict), 'output_config must be an object')
+    unknown = set(config) - {'format', 'effort'}
+    require(not unknown, 'Unsupported output_config fields: ' + ', '.join(sorted(unknown)))
+    effort = config.get('effort')
+    require(effort is None or (isinstance(effort, str) and effort in ('low', 'medium', 'high', 'xhigh', 'max')),
+            'output_config.effort must be low, medium, high, xhigh, max or null')
+    if effort is not None:
+        # Anthropic effort also applies without thinking. CodeAgent's verified
+        # Provider only exposes a thinking switch, so do not invent a budget,
+        # turn thinking on, or forward an unsupported graded control upstream.
+        logging.getLogger('codeagent_gateway').info(
+            '推理强度 %s 作为提示接受；内部接口未验证分级控制，仍按 thinking 设置执行', effort)
     old, new = raw.get('output_format'), config.get('format')
     require(not (old is not None and new is not None), 'Use output_format or output_config.format, not both')
     value = old if old is not None else new
@@ -84,11 +96,17 @@ def structured_output(raw, body):
 def to_chat(raw):
     require(raw.get('store') is not True, 'Server-side storage is unsupported')
     require(raw.get('n', 1) == 1, 'Messages supports one output per request')
+    for field in ('container', 'mcp_servers'):
+        require(not raw.get(field), f'{field} requires an Anthropic server runtime and cannot be forwarded to CodeAgent')
     for key in ('context_management',):
         require(not raw.get(key), f'{key} is not yet supported')
     thinking = raw.get('thinking') or {'type': 'disabled'}
     require(isinstance(thinking, dict) and thinking.get('type') in ('disabled', 'enabled', 'adaptive'), 'Invalid thinking configuration')
-    require(not set(thinking) - {'type', 'budget_tokens'}, 'Unsupported thinking fields')
+    unknown = set(thinking) - {'type', 'budget_tokens', 'display'}
+    require(not unknown, 'Unsupported thinking fields: ' + ', '.join(sorted(unknown)))
+    display = thinking.get('display')
+    require(display is None or display in ('summarized', 'omitted'), 'Unsupported thinking.display; use summarized or omitted')
+    require(display is None or thinking['type'] != 'disabled', 'thinking.display requires thinking enabled')
     if 'budget_tokens' in thinking:
         require(thinking['type'] == 'enabled' and type(thinking['budget_tokens']) is int and thinking['budget_tokens'] > 0,
                 'thinking budget_tokens must be a positive integer for enabled thinking')
@@ -101,7 +119,9 @@ def to_chat(raw):
             body[key] = raw[key]
     if 'max_tokens' in body:
         require(type(body['max_tokens']) is int and body['max_tokens'] > 0, 'max_tokens must be a positive integer')
-    require(raw.get('top_k') is None, 'top_k has no portable Chat Completions equivalent')
+    if raw.get('top_k') is not None:
+        require(type(raw['top_k']) is int and raw['top_k'] >= 0, 'top_k must be a nonnegative integer')
+        logging.getLogger('codeagent_gateway').info('top_k 未传给内部接口：尚未验证对应采样能力，使用上游默认值')
     if 'stop_sequences' in raw:
         require(isinstance(raw['stop_sequences'], list) and all(isinstance(x, str) for x in raw['stop_sequences']),
                 'stop_sequences must be a string array')
@@ -114,12 +134,25 @@ def to_chat(raw):
         name = tool.get('name')
         require(isinstance(name, str) and name and name not in names, 'Tool names must be nonempty and unique')
         require(isinstance(tool.get('input_schema'), dict), 'Tool input_schema must be an object')
-        require(not tool.get('defer_loading') and not tool.get('allowed_callers'), 'Deferred and programmatic tools are not yet supported')
+        require(type(tool.get('defer_loading', False)) is bool, 'defer_loading must be boolean')
+        callers = tool.get('allowed_callers', ['direct'])
+        require(isinstance(callers, list) and callers and all(c == 'direct' for c in callers),
+                'Only allowed_callers:["direct"] is supported; server-side code execution is unavailable')
+        if tool.get('defer_loading'):
+            logging.getLogger('codeagent_gateway').debug('工具 %s：使用完整定义提前加载，不启用延迟工具搜索', name)
         names.add(name)
         fn = {'name': name, 'parameters': tool['input_schema']}
+        require('description' not in tool or isinstance(tool['description'], str), 'Tool description must be text')
+        require('strict' not in tool or type(tool['strict']) is bool, 'Tool strict must be boolean')
         for key in ('description', 'strict'):
             if key in tool:
                 fn[key] = tool[key]
+        if 'input_examples' in tool:
+            examples = tool['input_examples']
+            require(isinstance(examples, list) and all(isinstance(example, dict) for example in examples),
+                    'input_examples must be an array of objects')
+            if examples:
+                fn['description'] = (fn.get('description') or '') + '\nExample inputs:\n' + json.dumps(examples, ensure_ascii=False)
         body.setdefault('tools', []).append({'type': 'function', 'function': fn})
     choice = raw.get('tool_choice')
     if choice is not None:

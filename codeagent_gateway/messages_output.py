@@ -33,6 +33,8 @@ class MessagesStream:
             raise bad('Non-string upstream text/reasoning')
         if not text:
             return
+        if kind == 'thinking' and self.owner.request.context.get('omit_thinking'):
+            text = ''  # Keep an unsigned empty block; never leak omitted text into deltas or JSON.
         if self.active is not None and self.content[self.active]['type'] == 'tool_use':
             self.deferred.append((kind, text))
             return

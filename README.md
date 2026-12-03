@@ -54,7 +54,7 @@ python -m codeagent_gateway start
 | 工具 | tools/tool_choice/parallel_tool_calls、strict schema、旧 functions/function_call 及工具结果原样传递；流式 arguments 逐段返回 |
 | 生成参数 | temperature、top_p、stop、seed、penalties、logit_bias、max_tokens/max_completion_tokens、n 等保留，不再强制 n=1 |
 | 输出格式 | response_format 的 json_object/json_schema、strict、音频输出设置等传给上游；约束是否生效取决于上游 |
-| 推理 | 不再强制关闭 thinking；保留 reasoning_content 等响应字段。reasoning_effort 保留，同时参考原 Provider 补充 enable_thinking 开关；显式 enable_thinking 优先。布尔开关不能保证 high/medium/low 等级语义 |
+| 推理 | 不再强制关闭 thinking；保留 reasoning_content 等响应字段。reasoning_effort 参考原 Provider 转换为 enable_thinking 开关后移除；显式 enable_thinking 优先。布尔开关不能保证 high/medium/low 等级语义 |
 | 响应信息 | 保留原始 ID、时间、模型、多个 choices、拒绝信息、annotations、logprobs、usage 明细、system_fingerprint、service_tier 及扩展字段 |
 | 流式 | 保留各 choice 的 delta、工具参数片段、结束原因、usage chunk；支持 stream_options，检查各 choice 结束及 `[DONE]` |
 | 非流式 | 上游 JSON 响应直接返回；若上游忽略 stream:false 而返回 SSE，则聚合文本、推理、工具调用和 logprobs |
@@ -81,7 +81,7 @@ python -m codeagent_gateway start
 
 结构化输出支持 `output_config.format` 或旧版 `output_format` 的 JSON Schema，转换为上游 `response_format.json_schema` 并指定 strict。上游是否支持并遵守 schema 仍需实机确认，网关没有独立 JSON Schema 校验器。
 
-当前不支持 output_config.effort、服务端内置工具、延迟工具和 top_k，收到相关请求会明确拒绝。cache_control 仅作为缓存提示忽略，不承诺缓存效果；metadata 不发往推理服务。stop_sequences 会转发，但上游只返回 stop 时无法确定匹配的是哪条停止序列，因此不伪造 stop_sequence。缺少 max_tokens 时暂兼容旧客户端使用默认 4096。
+`output_config.effort` 接受 low / medium / high / xhigh / max（或 null），可与 format 同时使用。内部接口尚未验证分级推理控制，因此等级仅作为提示接受并记录日志，不转发、不伪造 token 预算，也不覆盖 thinking 开关；省略 thinking 时仍默认关闭。`top_k` 接受非负整数，但因上游能力未验证而不转发，并记录降级日志。完整自定义工具的 `defer_loading:true` 降级为提前加载（可能增加上下文），`allowed_callers:["direct"]` 按普通工具处理，`input_examples` 保留在工具描述中。服务端工具搜索、代码执行、container、mcp_servers 仍明确拒绝，不能仅删除字段后假装执行。cache_control 仅作为缓存提示忽略，不承诺缓存效果；metadata 不发往推理服务。stop_sequences 会转发，但上游只返回 stop 时无法确定匹配的是哪条停止序列，因此不伪造 stop_sequence。缺少 max_tokens 时暂兼容旧客户端使用默认 4096。
 
 `POST http://127.0.0.1:8787/v1/messages/count_tokens` 提供**本地文本粗估**：计入系统指令、工具 schema、调用/结果历史及结构化输出 schema，将转换后 JSON 的 UTF-8 字节数按 3 字节/token 折算并加消息开销。它不是 CodeAgent 官方计数，也不是模型 tokenizer；不同语言、代码和模型会产生明显误差，不能保证不超上下文。响应头 `X-CodeAgent-Token-Count: estimated-text-utf8-v1` 和终端提示标明估算；不发起额外模型调用，不用估算值替换推理响应里的 usage。图片计数明确返回不支持，不猜图片 token 数。
 
@@ -94,6 +94,8 @@ Claude Code 自动压缩、beta 功能及完整实机流程仍需后续验收。
 Messages 支持 `thinking.type` 为 `enabled` / `adaptive` / `disabled`，映射至内部 `enable_thinking` 开关。上游 `reasoning_content`（或字符串 `reasoning`）映射成 thinking_delta；普通文本保持 text_delta。`budget_tokens` 仅校验类型并提示，不作为内部模型的硬限制，adaptive 也不代表实现了 Anthropic 自适应预算。
 
 输出 thinking 使用**空 signature，明确无签名**；不会伪造 Anthropic 签名。下一轮可将该无签名内容回传，网关转换成 assistant.reasoning_content。外部非空签名、redacted_thinking 和供应商专属 thinking_blocks 明确拒绝。实际模型是否接受回传、Claude Code 当前版本是否接受无签名 thinking 仍需实机确认；这不是原生 Claude thinking 的等价实现。
+
+`thinking.display` 支持 `summarized` 与 `omitted`：前者返回上游已有思考文本，不额外调用摘要模型；后者返回空思考文本和空签名，不泄露隐藏文本，也不具备 Anthropic 加密思考回传能力。两者均不改变思考开关；`disabled` 不接受 display。未知 thinking/output_config 子字段的错误会列出字段名。
 
 ### 上下文管理（实验性适配）
 
@@ -183,3 +185,20 @@ W3 登录沿用 Provider 的授权、轮询、用户验证和刷新端点；原 
 终端支持时自动使用少量状态颜色，无额外依赖；重定向输出或设置 `NO_COLOR` 时使用纯文本。不支持 ANSI 的 Windows 终端也自动回退为纯文本。
 
 Auto 模型：网关保留模型目录中的内部路由元数据，并按实机截图解析 `isAutoRoute` / `autoRouteTo` 和顶层或 `customConfig` 内的 `route_models` 字典条目（两层均支持 JSON 字符串）。排除 classifier，按 large → medium → small 优先选目标，否则使用第一个有效候选。不根据模型名称猜测路由，不要求用户填写别名；调试日志会记录入口模型到实际目标的转换。缺少目标、不可识别路由或自指路由明确报错。已按原版 Provider 截图补齐 `modelParam` 默认参数合并（支持对象及 JSON 字符串）：入口模型 → 实际目标模型 → 客户端请求，后者优先。默认参数仅保留在内部，不要求用户配置，也不允许其注入消息、工具或流式设置。显式思考设置会清理冲突的模型默认值；`reasoning_effort` 转换为内部思考开关后不再重复发送。Chat Completions 未指定思考设置时保留模型默认值，不沿用旧 Umeko 界面的“省略即关闭”约定；Messages 默认关闭、Responses 暂不支持思考的协议行为保持不变。
+
+### Claude 请求兼容复查（2026-12-03）
+
+本次核对了请求解析、上下文编辑、工具定义与结果、thinking 回传及流式输出。参考 LiteLLM 的按提供商能力转换、Claude Code Router 的提前加载工具降级，以及 claude-code-proxy 的参数透传；这些项目通用后端的能力不直接视为 CodeAgent 已支持。
+
+| 字段/行为 | 网关处理及边界 |
+| --- | --- |
+| output_config.format + effort | 可同时提交；schema 转换，effort 校验后降级为提示，不控制精确等级 |
+| thinking enabled/adaptive/disabled、budget_tokens、display | 开关转换，预算提示，显示/隐藏输出；不支持 between_tools 或 updates 的专属行为 |
+| clear_thinking、clear_tool_uses、compact | 按上述规则执行；不是直接把未知策略丢弃 |
+| custom tools、strict、tool_choice、并行调用 | 转换；完整 deferred 定义提前加载，direct caller 可用，examples 写入描述 |
+| cache_control、metadata、service_tier、speed、beta 请求头 | 不作为上游执行能力传递；不承诺缓存、服务优先级或快速模式 |
+| top_k | 校验后忽略并记录；不能证明内部采样器支持 |
+| 服务端工具、程序化调用、tool_reference、PDF/file ID、签名/加密思考 | 仍无对应实现，不能无损降级，明确拒绝；不自动执行工具或抓取文件 |
+| Messages/count_tokens | 共用请求转换和上下文编辑；仅支持文本粗估 |
+
+参考来源：[LiteLLM 转换实现](https://github.com/BerriAI/litellm/blob/main/litellm/llms/anthropic/messages/adapters/transformation.py)、[CCR 延迟工具兼容](https://github.com/musistudio/claude-code-router/blob/main/docs/src/content/docs/en/configuration/providers.md#deferred-tool-loading-compatibility)、[claude-code-proxy](https://github.com/1rgs/claude-code-proxy/blob/main/server.py)、[Anthropic thinking](https://platform.claude.com/docs/en/build-with-claude/thinking)、[工具字段参考](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-reference)。没有引入这些项目作为运行依赖。此次为源码审查和本地验证，完整 Claude harness 内网任务仍需实机验收。
