@@ -140,7 +140,7 @@ class ChatHTTPTests(unittest.TestCase):
     def test_reasoning_enabled_and_explicit_switch_wins(self):
         self.call(reasoning_effort='high')
         self.assertTrue(self.up.body['enable_thinking'])
-        self.assertEqual(self.up.body['reasoning_effort'], 'high')
+        self.assertNotIn('reasoning_effort', self.up.body)
         self.call(reasoning_effort='none')
         self.assertFalse(self.up.body['enable_thinking'])
         self.call(reasoning_effort='high', enable_thinking=False)

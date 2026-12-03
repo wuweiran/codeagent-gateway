@@ -285,6 +285,20 @@ class W3Session:
         logging.getLogger(__name__).debug('W3 [model-route] %r -> %r', model, target)
         return target
 
+    def model_defaults(self, model, target):
+        """Merge entry and resolved target defaults without exposing catalog internals."""
+        defaults = {}
+        for model_id in dict.fromkeys((model, target)):
+            value = self.routes.get(model_id, {}).get('modelParam')
+            if isinstance(value, str):
+                try:
+                    value = json.loads(value)
+                except ValueError:
+                    value = None
+            if isinstance(value, dict):
+                defaults.update(value)
+        return defaults
+
     @staticmethod
     def catalog(data, routes=None):
         rows = business_data(data) if isinstance(data, dict) else data
@@ -300,7 +314,7 @@ class W3Session:
             if isinstance(model, str) and model.strip():
                 item = {'id': model}
                 if routes is not None and isinstance(row, dict):
-                    routes[model] = {key: row[key] for key in ('isAutoRoute', 'autoRouteTo', 'route_models', 'customConfig') if key in row}
+                    routes[model] = {key: row[key] for key in ('isAutoRoute', 'autoRouteTo', 'route_models', 'customConfig', 'modelParam') if key in row}
                 if isinstance(row, dict):
                     custom = row.get('customConfig', {})
                     if isinstance(custom, str):

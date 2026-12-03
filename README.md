@@ -181,4 +181,4 @@ W3 登录沿用 Provider 的授权、轮询、用户验证和刷新端点；原 
 
 终端支持时自动使用少量状态颜色，无额外依赖；重定向输出或设置 `NO_COLOR` 时使用纯文本。不支持 ANSI 的 Windows 终端也自动回退为纯文本。
 
-Auto 模型：网关保留模型目录中的内部路由元数据，并按实机截图解析 `isAutoRoute` / `autoRouteTo` 和顶层或 `customConfig` 内的 `route_models` 字典条目（两层均支持 JSON 字符串）。排除 classifier，按 large → medium → small 优先选目标，否则使用第一个有效候选。不根据模型名称猜测路由，不要求用户填写别名；调试日志会记录入口模型到实际目标的转换。缺少目标、不可识别路由或自指路由明确报错。此阶段尚未补齐目标模型默认参数合并，待剩余实机源码核对。
+Auto 模型：网关保留模型目录中的内部路由元数据，并按实机截图解析 `isAutoRoute` / `autoRouteTo` 和顶层或 `customConfig` 内的 `route_models` 字典条目（两层均支持 JSON 字符串）。排除 classifier，按 large → medium → small 优先选目标，否则使用第一个有效候选。不根据模型名称猜测路由，不要求用户填写别名；调试日志会记录入口模型到实际目标的转换。缺少目标、不可识别路由或自指路由明确报错。已按原版 Provider 截图补齐 `modelParam` 默认参数合并（支持对象及 JSON 字符串）：入口模型 → 实际目标模型 → 客户端请求，后者优先。默认参数仅保留在内部，不要求用户配置，也不允许其注入消息、工具或流式设置。显式思考设置会清理冲突的模型默认值；`reasoning_effort` 转换为内部思考开关后不再重复发送。Chat Completions 未指定思考设置时保留模型默认值，不沿用旧 Umeko 界面的“省略即关闭”约定；Messages 默认关闭、Responses 暂不支持思考的协议行为保持不变。

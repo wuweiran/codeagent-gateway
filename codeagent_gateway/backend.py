@@ -178,7 +178,9 @@ class Backend:
             if request.model not in self.catalog:
                 raise GatewayError('Unknown model; refresh /v1/models or run models', 404, 'model_not_found')
             model = request.model
+        entry_model = model
         model = self.w3.resolve_model(model)
+        defaults = self.w3.model_defaults(entry_model, model)
         body = dict(request.body, model=model)
         if request.protocol != 'chat':
             body.setdefault('max_tokens', self.config.get('max_output_tokens', 4096))
@@ -187,13 +189,28 @@ class Backend:
             else:
                 body['enable_thinking'] = False
         else:
-            # CodeAgent exposes a boolean thinking switch, not graded effort (Provider 0.1.9).
-            if 'reasoning_effort' in body and 'enable_thinking' not in body:
-                effort = body['reasoning_effort']
-                if effort is not None:
-                    body['enable_thinking'] = str(effort).casefold() not in ('none', 'off', '')
             if 'max_output_tokens' in self.config and not any(body.get(k) is not None for k in ('max_tokens', 'max_completion_tokens')):
                 body['max_tokens'] = self.config['max_output_tokens']
+        # Catalog parameters are generation defaults, never a source of conversation
+        # data, tool definitions, routing or transport settings.
+        for key in ('model', 'messages', 'stream', 'stream_options', 'tools', 'tool_choice',
+                    'parallel_tool_calls', 'functions', 'function_call', 'store', 'user',
+                    'metadata', 'n'):
+            defaults.pop(key, None)
+        thinking_keys = ('enable_thinking', 'thinking', 'chat_template_kwargs', 'reasoning')
+        if any(key in body for key in (*thinking_keys, 'reasoning_effort')):
+            for key in (*thinking_keys, 'reasoning_effort'):
+                defaults.pop(key, None)
+        if any(key in body for key in ('max_tokens', 'max_completion_tokens')):
+            defaults.pop('max_tokens', None)
+            defaults.pop('max_completion_tokens', None)
+        body = {**defaults, **body}
+        # Explicit native thinking controls win over the generic effort alias.
+        # Unlike the old Umeko UI, an omitted setting does not mean "off".
+        if 'reasoning_effort' in body:
+            effort = body.pop('reasoning_effort')
+            if not any(key in body for key in thinking_keys) and effort is not None:
+                body['enable_thinking'] = bool(effort) and str(effort).strip().casefold() not in ('', 'none', 'off', '无')
         url = self.w3.inference_base().rstrip('/') + '/api/v2/chat/completions'
         response = self.transport.open(url, body, self.headers())
         return response
