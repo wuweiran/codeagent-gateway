@@ -105,7 +105,10 @@ def to_chat(raw):
     unknown = set(thinking) - {'type', 'budget_tokens', 'display'}
     require(not unknown, 'Unsupported thinking fields: ' + ', '.join(sorted(unknown)))
     display = thinking.get('display')
-    require(display is None or display in ('summarized', 'omitted'), 'Unsupported thinking.display; use summarized or omitted')
+    require(display is None or display in ('summarized', 'omitted', 'updates'),
+            'Unsupported thinking.display: ' + repr(display)[:80] + '; use summarized, omitted or updates')
+    if display == 'updates':
+        logging.getLogger('codeagent_gateway').info('thinking.display=updates 降级为隐藏思考文本；内部接口未提供独立进度摘要')
     require(display is None or thinking['type'] != 'disabled', 'thinking.display requires thinking enabled')
     if 'budget_tokens' in thinking:
         require(thinking['type'] == 'enabled' and type(thinking['budget_tokens']) is int and thinking['budget_tokens'] > 0,
@@ -172,9 +175,25 @@ def to_chat(raw):
     messages = raw.get('messages')
     require(isinstance(messages, list) and messages, 'messages must be a nonempty array')
     pending, used = set(), set()
-    for message in messages:
-        require(isinstance(message, dict) and message.get('role') in ('user', 'assistant'), 'Messages roles must be user or assistant')
-        role, content = message['role'], message.get('content')
+    for index, message in enumerate(messages):
+        require(isinstance(message, dict), f'messages[{index}] must be an object')
+        role, content = message.get('role'), message.get('content')
+        require(role in ('user', 'assistant', 'system', 'developer'),
+                f'Unsupported messages[{index}].role: ' + repr(role)[:80])
+        if 'output_config' in message:
+            config = message['output_config']
+            require(role == 'system' and isinstance(config, dict) and set(config) <= {'effort'},
+                    f'messages[{index}].output_config only supports effort on system messages')
+            # The beta effort-only system message changes a setting, not the
+            # conversation. Like top-level effort, this is advisory for CodeAgent.
+            structured_output({'output_config': config}, {})
+        if role in ('system', 'developer'):
+            instruction = text_blocks(content if content is not None else [])
+            if instruction:
+                require(not pending, 'System instructions cannot interrupt pending tool results')
+                # Keep mid-conversation instructions at their original position.
+                body['messages'].append({'role': 'system', 'content': instruction})
+            continue
         if isinstance(content, str):
             require(not pending, 'Missing tool_result for preceding tool_use')
             body['messages'].append({'role': role, 'content': content})

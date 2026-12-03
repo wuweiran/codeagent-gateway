@@ -48,7 +48,7 @@ def parse_request(protocol, raw):
         from .context import prepare
         prepared, metadata = prepare(raw)
         body = to_chat(prepared)
-        metadata['omit_thinking'] = (prepared.get('thinking') or {}).get('display') == 'omitted'
+        metadata['omit_thinking'] = (prepared.get('thinking') or {}).get('display') in ('omitted', 'updates')
         return Request(protocol, model, body, bool(raw.get('stream', False)), context=metadata)
     for key in ('previous_response_id', 'conversation', 'background'):
         require(not raw.get(key), f'{key} is unsupported; send complete history with each request')

@@ -84,7 +84,9 @@ def prepare(raw):
     if latest:
         i, j, summary = latest
         tail = messages[i]['content'][j+1:]
-        raw['messages'] = [{'role': 'user', 'content': 'Previous conversation summary:\n' + summary}]
+        # Conversation compaction must not erase explicit system/developer instructions.
+        instructions = [m for m in messages[:i] if isinstance(m, dict) and m.get('role') in ('system', 'developer')]
+        raw['messages'] = instructions + [{'role': 'user', 'content': 'Previous conversation summary:\n' + summary}]
         if tail:
             raw['messages'].append({'role': 'assistant', 'content': tail})
         raw['messages'].extend(messages[i+1:])

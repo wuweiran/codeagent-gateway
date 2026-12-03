@@ -95,7 +95,7 @@ Messages 支持 `thinking.type` 为 `enabled` / `adaptive` / `disabled`，映射
 
 输出 thinking 使用**空 signature，明确无签名**；不会伪造 Anthropic 签名。下一轮可将该无签名内容回传，网关转换成 assistant.reasoning_content。外部非空签名、redacted_thinking 和供应商专属 thinking_blocks 明确拒绝。实际模型是否接受回传、Claude Code 当前版本是否接受无签名 thinking 仍需实机确认；这不是原生 Claude thinking 的等价实现。
 
-`thinking.display` 支持 `summarized` 与 `omitted`：前者返回上游已有思考文本，不额外调用摘要模型；后者返回空思考文本和空签名，不泄露隐藏文本，也不具备 Anthropic 加密思考回传能力。两者均不改变思考开关；`disabled` 不接受 display。未知 thinking/output_config 子字段的错误会列出字段名。
+`thinking.display` 支持 `summarized`、`omitted` 和降级处理的 `updates`：前者返回上游已有思考文本，不额外调用摘要模型；后者返回空思考文本和空签名，不泄露隐藏文本，也不具备 Anthropic 加密思考回传能力。`updates` 按 `omitted` 隐藏思考文本并记录降级日志，不伪造独立进度摘要。以上均不改变思考开关；`disabled` 不接受 display。未知 thinking/output_config 子字段的错误会列出字段名。
 
 ### 上下文管理（实验性适配）
 
@@ -193,7 +193,7 @@ Auto 模型：网关保留模型目录中的内部路由元数据，并按实机
 | 字段/行为 | 网关处理及边界 |
 | --- | --- |
 | output_config.format + effort | 可同时提交；schema 转换，effort 校验后降级为提示，不控制精确等级 |
-| thinking enabled/adaptive/disabled、budget_tokens、display | 开关转换，预算提示，显示/隐藏输出；不支持 between_tools 或 updates 的专属行为 |
+| thinking enabled/adaptive/disabled、budget_tokens、display | 开关转换，预算提示，显示/隐藏输出；不支持 between_tools；updates 按 omitted 降级 |
 | clear_thinking、clear_tool_uses、compact | 按上述规则执行；不是直接把未知策略丢弃 |
 | custom tools、strict、tool_choice、并行调用 | 转换；完整 deferred 定义提前加载，direct caller 可用，examples 写入描述 |
 | cache_control、metadata、service_tier、speed、beta 请求头 | 不作为上游执行能力传递；不承诺缓存、服务优先级或快速模式 |
@@ -202,3 +202,7 @@ Auto 模型：网关保留模型目录中的内部路由元数据，并按实机
 | Messages/count_tokens | 共用请求转换和上下文编辑；仅支持文本粗估 |
 
 参考来源：[LiteLLM 转换实现](https://github.com/BerriAI/litellm/blob/main/litellm/llms/anthropic/messages/adapters/transformation.py)、[CCR 延迟工具兼容](https://github.com/musistudio/claude-code-router/blob/main/docs/src/content/docs/en/configuration/providers.md#deferred-tool-loading-compatibility)、[claude-code-proxy](https://github.com/1rgs/claude-code-proxy/blob/main/server.py)、[Anthropic thinking](https://platform.claude.com/docs/en/build-with-claude/thinking)、[工具字段参考](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-reference)。没有引入这些项目作为运行依赖。此次为源码审查和本地验证，完整 Claude harness 内网任务仍需实机验收。
+
+Messages 也接受消息数组中的 system/developer 文本指令（developer 按 system 传递，保留消息位置），以及新版 effort-only system 消息（空 content + output_config.effort）。后者校验后按 effort 提示降级，不作为空对话发送，也不打断工具结果配对。客户端摘要回传不会删除摘要之前的 system/developer 指令。未知角色、未知 display 值会在报错中显示索引和实际值，不打印消息正文。
+
+新版格式依据：[逐轮 effort](https://platform.claude.com/docs/en/build-with-claude/effort-per-message)、[thinking 显示控制](https://platform.claude.com/docs/en/build-with-claude/thinking)。接受这些格式不等于 CodeAgent 原生支持 Anthropic beta 能力。
