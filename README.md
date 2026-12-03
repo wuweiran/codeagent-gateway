@@ -123,12 +123,18 @@ Messages 支持 `thinking.type` 为 `enabled` / `adaptive` / `disabled`，映射
 
 ## Responses 当前边界
 
-Responses 本轮不扩展：仍为文本/函数工具子集，工具参数收齐并验证为 JSON 对象后返回，W3 推理关闭 thinking。
+Responses 已补齐第一批 Codex 适配，仍需 Codex 实机验收：
 
-- custom tools 通过 `{ "input": "..." }` 函数参数转换，不实现 grammar 约束。
-- 无状态；发送完整历史，使用 `store:false`。不支持 previous_response_id、后台任务、压缩端点或 WebSocket。
-- 暂不支持图片、扩展推理内容、Computer Use、服务端内置工具；客户端自动压缩及 beta 功能未验收。
-- 上游未提供用量时返回 0；不代表实际无消耗。
+- `reasoning.effort` 映射为 `reasoning_effort` 与 `enable_thinking`；不再强制关闭显式请求的思考。强度等级的实际效果依赖内部模型。未指定时仍默认关闭思考。
+- 上游 `thinking.content` / `reasoning_content` / `reasoning` 文本转换为 reasoning item 和 `response.reasoning_summary_*` 流式事件。这里承载上游已经返回的思考文本，不额外调用模型生成摘要，也不承诺 concise/detailed 长度控制。支持明文 reasoning 历史回传，与同轮正文、函数调用合并；不伪造 `encrypted_content`，不支持加密推理或跨协议签名回放。
+- 支持 `text.format` 的 text、json_object、json_schema，转换为 Chat Completions `response_format`；是否严格遵守 schema 依赖上游模型。`text.verbosity` 接受为提示，不保证执行。
+- 支持输入图片的 HTTP(S) URL、base64 data URI，以及工具结果中的图片；网关不下载图片，工具结果图片放入后续 user 消息。file_id、文件和视频输入暂不支持。
+- 普通函数和 custom tools 可多轮回传；校验调用 ID 配对，合并同轮多个调用。custom tools 通过 `{ "input": "..." }` 函数参数转换，不实现 grammar 约束。**工具参数仍收齐并验证后返回，尚非实时增量工具流。**
+- 请求上游流式 usage；保留 cached_tokens、reasoning_tokens 明细。Responses 的 input_tokens 保留包含缓存的总输入量（与 Messages 的计数规则不同）；没有 usage 时返回 null，不伪造零消耗。
+- 要求上游 finish_reason 和 SSE `[DONE]` 正常收尾；断流、无效工具参数不发送成功完成事件。输出长度截断返回 incomplete，并不交付未完整生成的工具调用。
+- 无状态；发送完整历史，使用 `store:false`。不支持 previous_response_id、后台任务、压缩端点、WebSocket、服务端内置工具、Computer Use。自动历史截断明确拒绝，压缩交给客户端 harness。
+
+参考并核对了 [LiteLLM Responses 请求转换](https://github.com/BerriAI/litellm/blob/main/litellm/responses/litellm_completion_transformation/transformation.py)、[流式适配器](https://github.com/BerriAI/litellm/blob/main/litellm/responses/litellm_completion_transformation/streaming_iterator.py)、[Codex 请求定义](https://github.com/openai/codex/blob/main/codex-rs/codex-api/src/common.rs) 和 [历史消息类型](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/models.rs)。独立实现转换逻辑，没有引入 LiteLLM 运行依赖。服务端状态、托管工具等不是本地网关的必备功能；不能以支持这些字段的数量衡量 Codex 适配是否完成。
 
 三个推理接口共用取消与等待处理：
 

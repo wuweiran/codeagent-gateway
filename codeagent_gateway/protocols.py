@@ -50,19 +50,14 @@ def parse_request(protocol, raw):
         body = to_chat(prepared)
         metadata['omit_thinking'] = (prepared.get('thinking') or {}).get('display') in ('omitted', 'updates')
         return Request(protocol, model, body, bool(raw.get('stream', False)), context=metadata)
+    require(protocol == 'responses', 'Unknown protocol')
+    require(raw.get('n', 1) == 1, 'Only n=1 is supported')
     for key in ('previous_response_id', 'conversation', 'background'):
         require(not raw.get(key), f'{key} is unsupported; send complete history with each request')
     require(raw.get('store') is not True, 'Server-side storage is unsupported; use store:false')
     require(not raw.get('context_management'), 'context_management is not yet supported')
     require(not raw.get('thinking') or raw['thinking'] == {'type': 'disabled'},
             'Extended thinking is not yet supported; disable it for this version')
-    require(not raw.get('reasoning') or raw['reasoning'].get('effort') in (None, 'none'),
-            'Responses reasoning is not yet supported')
-    if 'n' in raw:
-        require(raw['n'] == 1, 'Only n=1 is supported')
-    if raw.get('text'):
-        require(raw['text'].get('format', {}).get('type', 'text') == 'text',
-                'Structured response formats are not yet supported')
     body = {'model': model, 'stream': True, 'messages': []}
     for key in ('temperature', 'top_p', 'seed', 'parallel_tool_calls', 'stop'):
         if key in raw:
@@ -71,22 +66,19 @@ def parse_request(protocol, raw):
     if limit is not None:
         require(type(limit) is int and limit > 0, 'Output token limit must be a positive integer')
         body['max_tokens'] = limit
+    from .responses import content, options, reasoning_text
+    options(raw, body)
     custom = set()
     tools = []
+    require(isinstance(raw.get('tools', []), list), 'tools must be an array')
     for tool in raw.get('tools', []):
         require(isinstance(tool, dict), 'Invalid tool definition')
-        if protocol == 'chat':
-            require(tool.get('type') == 'function', 'Only function tools are supported')
-            fn = tool['function']
-        elif protocol == 'messages':
-            require(tool.get('type', 'custom') == 'custom', 'Server-side tools are unsupported')
-            fn = {'name': tool['name'], 'description': tool.get('description', ''),
-                  'parameters': tool['input_schema']}
-        elif tool.get('type') == 'function':
+        if tool.get('type') == 'function':
             fn = {k: tool[k] for k in ('name', 'description', 'parameters', 'strict') if k in tool}
         elif tool.get('type') == 'custom':
             # Freeform tools are transported as a function with one string argument.
             # Grammar enforcement remains a client responsibility.
+            require(isinstance(tool.get('name'), str) and tool['name'], 'Tool name is required')
             custom.add(tool['name'])
             fn = {'name': tool['name'], 'description': tool.get('description', ''),
                   'parameters': {'type': 'object', 'properties': {'input': {'type': 'string'}},
@@ -101,14 +93,11 @@ def parse_request(protocol, raw):
     if 'tool_choice' in raw:
         choice = raw['tool_choice']
         if isinstance(choice, dict):
-            if protocol == 'messages':
-                if 'disable_parallel_tool_use' in choice:
-                    body['parallel_tool_calls'] = not choice['disable_parallel_tool_use']
-                choice = ({'type': 'function', 'function': {'name': choice['name']}}
-                          if choice.get('type') == 'tool' else {'any': 'required'}.get(choice.get('type'), choice.get('type')))
-            elif protocol == 'responses':
-                require(choice.get('type') in ('function', 'custom'), 'Unsupported tool_choice')
-                choice = {'type': 'function', 'function': {'name': choice['name']}}
+            require(choice.get('type') in ('function', 'custom'), 'Unsupported tool_choice')
+            require(isinstance(choice.get('name'), str) and choice['name'], 'tool_choice requires name')
+            choice = {'type': 'function', 'function': {'name': choice['name']}}
+        else:
+            require(choice in ('auto', 'none', 'required'), 'Invalid tool_choice')
         body['tool_choice'] = choice
     messages = body['messages']
     if protocol == 'responses':
@@ -118,69 +107,64 @@ def parse_request(protocol, raw):
         if isinstance(items, str):
             items = [{'role': 'user', 'content': items}]
         require(isinstance(items, list), 'input must be text or an array')
+        pending, seen, images_pending = set(), set(), []
         for item in items:
+            require(isinstance(item, dict), 'Responses input items must be objects')
+            require(not item.get('encrypted_content'), 'Encrypted input items are unsupported')
             kind = item.get('type', 'message')
+            if kind not in ('function_call_output', 'custom_tool_call_output') and images_pending:
+                require(not pending, 'All parallel tool results must precede the next message')
+                messages.append({'role': 'user', 'content': images_pending})
+                images_pending = []
             if kind == 'message':
-                messages.append({'role': item['role'], 'content': text_content(item['content'])})
+                require(not pending, 'Missing tool results before the next message')
+                messages.append({'role': item.get('role'), 'content': content(item.get('content'))})
+            elif kind == 'reasoning':
+                value = reasoning_text(item)
+                if value:
+                    messages.append({'role': 'assistant', 'content': None, 'reasoning_content': value})
             elif kind in ('function_call', 'custom_tool_call'):
+                require(isinstance(item.get('call_id'), str) and item['call_id'] and item['call_id'] not in seen, 'Missing or duplicate call_id')
+                require(isinstance(item.get('name'), str) and item['name'], 'Tool call requires name')
+                require(isinstance(item.get('arguments' if kind == 'function_call' else 'input'), str), 'Tool call payload must be a string')
+                pending.add(item['call_id'])
+                seen.add(item['call_id'])
                 value = item.get('arguments', '') if kind == 'function_call' else json.dumps({'input': item['input']})
-                messages.append({'role': 'assistant', 'content': '', 'tool_calls': [
+                messages.append({'role': 'assistant', 'content': None, 'tool_calls': [
                     {'id': item['call_id'], 'type': 'function', 'function': {'name': item['name'], 'arguments': arguments(value)}}]})
             elif kind in ('function_call_output', 'custom_tool_call_output'):
-                messages.append({'role': 'tool', 'tool_call_id': item['call_id'], 'content': text_content(item['output'])})
+                require(isinstance(item.get('call_id'), str) and item['call_id'] in pending, 'Tool output requires a matching call_id in history')
+                pending.remove(item['call_id'])
+                result = content(item.get('output'))
+                images = [p for p in result if p['type'] == 'image_url'] if isinstance(result, list) else []
+                result_text = ''.join(p['text'] for p in result if p['type'] == 'text') if isinstance(result, list) else result
+                messages.append({'role': 'tool', 'tool_call_id': item['call_id'], 'content': result_text})
+                if images:
+                    images_pending.extend([{'type': 'text', 'text': 'Images from tool result ' + item['call_id']}, *images])
             else:
                 raise GatewayError(f'Unsupported Responses input item: {kind}')
-    elif protocol == 'messages':
-        if raw.get('system'):
-            messages.append({'role': 'system', 'content': text_content(raw['system'])})
-        if 'stop_sequences' in raw:
-            body['stop'] = raw['stop_sequences']
-        for message in raw.get('messages', []):
-            content = message['content']
-            if isinstance(content, str):
-                messages.append({'role': message['role'], 'content': content})
-                continue
-            require(isinstance(content, list), 'Invalid message content')
-            parts, calls, results = [], [], []
-            for block in content:
-                kind = block.get('type')
-                if kind == 'tool_use':
-                    calls.append({'id': block['id'], 'type': 'function', 'function': {
-                        'name': block['name'], 'arguments': arguments(block['input'])}})
-                elif kind == 'tool_result':
-                    result = text_content(block.get('content', ''))
-                    if block.get('is_error'):
-                        result = 'Tool error: ' + result
-                    results.append({'role': 'tool', 'tool_call_id': block['tool_use_id'], 'content': result})
-                else:
-                    parts.append(text_content([block]))
-            # Tool results must precede new user text in the same turn.
-            messages.extend(results)
-            if parts or calls:
-                msg = {'role': message['role'], 'content': '\n'.join(parts)}
-                if calls:
-                    msg['tool_calls'] = calls
-                messages.append(msg)
-    else:
-        require(isinstance(raw.get('messages'), list), 'messages must be an array')
-        for message in raw['messages']:
-            msg = copy.deepcopy(message)
-            msg['content'] = text_content(msg.get('content') or '')
-            if msg.get('tool_calls'):
-                require(msg['role'] == 'assistant', 'Only assistant messages can contain tool_calls')
-            messages.append(msg)
+        require(not pending, 'Missing tool results in history')
+        if images_pending:
+            messages.append({'role': 'user', 'content': images_pending})
     require(messages, 'At least one message is required')
     for message in messages:
         require(message.get('role') in ('system', 'developer', 'user', 'assistant', 'tool'), 'Invalid message role')
         if message['role'] == 'developer':
             message['role'] = 'system'
-    # A few Chat backends require parallel call history in one assistant message.
+    # Responses splits one assistant turn into reasoning, message and tool items.
     merged = []
     for message in messages:
-        if (merged and message.get('tool_calls') and not message['content']
-                and merged[-1].get('tool_calls') and not merged[-1]['content']):
-            merged[-1]['tool_calls'].extend(message['tool_calls'])
+        if merged and message['role'] == 'assistant' and merged[-1]['role'] == 'assistant':
+            prior = merged[-1]
+            if message.get('content'):
+                require(not isinstance(prior.get('content'), list) and not isinstance(message['content'], list),
+                        'Adjacent multimodal assistant messages are unsupported')
+                prior['content'] = (prior.get('content') or '') + message['content']
+            if message.get('reasoning_content'):
+                prior['reasoning_content'] = prior.get('reasoning_content', '') + message['reasoning_content']
+            if message.get('tool_calls'):
+                prior.setdefault('tool_calls', []).extend(message['tool_calls'])
         else:
             merged.append(message)
     body['messages'] = merged
-    return Request(protocol, model, body, raw.get('stream', False), custom)
+    return Request(protocol, model, body, raw.get('stream', False), custom, {'response_options': {k: raw[k] for k in ('reasoning', 'text', 'instructions', 'metadata') if k in raw}})

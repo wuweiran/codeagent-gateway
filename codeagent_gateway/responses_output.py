@@ -1,0 +1,171 @@
+"""Responses SSE conversion. Tool calls are committed only after argument validation."""
+import json
+
+from .errors import GatewayError
+from .streaming import Output, uid
+
+
+def bad(message):
+    return GatewayError(message, 502, 'upstream_protocol_error')
+
+
+class ResponsesOutput(Output):
+    def __init__(self, request):
+        super().__init__(request)
+        self.items = []
+        self.slots = {}
+        self.raw_usage = {}
+
+    def response(self, output, status='completed'):
+        usage = None
+        if self.raw_usage:
+            usage = {'input_tokens': self.raw_usage.get('prompt_tokens', 0),
+                     'output_tokens': self.raw_usage.get('completion_tokens', 0)}
+            usage['total_tokens'] = usage['input_tokens'] + usage['output_tokens']
+            for src, dst, field in (('prompt_tokens_details', 'input_tokens_details', 'cached_tokens'),
+                                    ('completion_tokens_details', 'output_tokens_details', 'reasoning_tokens')):
+                details = self.raw_usage.get(src) or {}
+                if field in details:
+                    usage[dst] = {field: details[field]}
+        return {'id': self.id, 'object': 'response', 'created_at': self.created,
+                'model': self.request.model, 'status': status, 'output': output,
+                'error': None, 'incomplete_details': {'reason': 'max_output_tokens'} if status == 'incomplete' else None,
+                'parallel_tool_calls': self.request.body.get('parallel_tool_calls', True),
+                'usage': usage if status != 'in_progress' else None, 'store': False,
+                **self.request.context.get('response_options', {})}
+
+    def text_events(self, kind, text):
+        if not isinstance(text, str):
+            raise bad('Upstream text/reasoning must be a string')
+        if not text:
+            return
+        thinking = kind == 'reasoning'
+        if kind not in self.slots:
+            index = len(self.items)
+            self.slots[kind] = index
+            item = ({'id': uid('rs_'), 'type': 'reasoning', 'summary': []} if thinking else
+                    {'id': uid('msg_'), 'type': 'message', 'role': 'assistant', 'content': []})
+            item['status'] = 'in_progress'
+            self.items.append(item)
+            yield self.event('response.output_item.added', output_index=index, item=dict(item))
+            part = {'type': 'summary_text', 'text': ''} if thinking else {'type': 'output_text', 'text': '', 'annotations': []}
+            item['summary' if thinking else 'content'] = [part]
+            fields = {'item_id': item['id'], 'output_index': index, 'summary_index' if thinking else 'content_index': 0}
+            yield self.event('response.reasoning_summary_part.added' if thinking else 'response.content_part.added', **fields, part=dict(part))
+        index = self.slots[kind]
+        item = self.items[index]
+        item['summary' if thinking else 'content'][0]['text'] += text
+        fields = {'item_id': item['id'], 'output_index': index, 'summary_index' if thinking else 'content_index': 0}
+        yield self.event('response.reasoning_summary_text.delta' if thinking else 'response.output_text.delta', **fields, delta=text)
+
+    def events(self, upstream):
+        yield self.event('response.created', response=self.response([], 'in_progress'))
+        yield self.event('response.in_progress', response=self.response([], 'in_progress'))
+        size = 0
+        for chunk in upstream:
+            if not isinstance(chunk, dict) or chunk.get('error') or chunk.get('type') == 'error' or chunk.get('success') is False:
+                raise bad('Upstream returned an error event')
+            usage = chunk.get('usage') or {}
+            if not isinstance(usage, dict):
+                raise bad('Invalid upstream usage')
+            for key in ('prompt_tokens', 'completion_tokens'):
+                if key in usage:
+                    if type(usage[key]) is not int or usage[key] < 0:
+                        raise bad('Invalid upstream token count')
+                    self.raw_usage[key] = usage[key]
+            for key, field in (('prompt_tokens_details', 'cached_tokens'), ('completion_tokens_details', 'reasoning_tokens')):
+                if usage.get(key) is not None:
+                    details = usage[key]
+                    if not isinstance(details, dict) or (field in details and (type(details[field]) is not int or details[field] < 0)):
+                        raise bad('Invalid upstream usage details')
+                    self.raw_usage[key] = {**self.raw_usage.get(key, {}), **details}
+            choices = chunk.get('choices') or []
+            if not isinstance(choices, list):
+                raise bad('Invalid upstream choices')
+            for choice in choices:
+                if choice.get('index', 0) != 0:
+                    raise bad('Multiple upstream choices are unsupported')
+                delta = choice.get('message') if 'message' in choice else choice.get('delta')
+                delta = delta or {}
+                if self.finish and any(delta.get(k) for k in ('content', 'thinking', 'reasoning_content', 'reasoning', 'tool_calls')):
+                    raise bad('Upstream sent content after finish_reason')
+                if delta.get('refusal'):
+                    raise bad('Upstream returned an unsupported refusal payload')
+                thinking = delta.get('thinking')
+                reason = thinking.get('content') if isinstance(thinking, dict) else None
+                if reason is None:
+                    reason = delta.get('reasoning_content', delta.get('reasoning'))
+                for kind, text in (('reasoning', reason), ('text', delta.get('content'))):
+                    if text is not None:
+                        if not isinstance(text, str):
+                            raise bad('Upstream text/reasoning must be a string')
+                        size += len(text)
+                        yield from self.text_events(kind, text)
+                for ordinal, call in enumerate(delta.get('tool_calls') or []):
+                    key = call.get('index', ordinal)
+                    if type(key) is not int or key < 0:
+                        raise bad('Invalid upstream tool index')
+                    slot = self.calls.setdefault(key, {'id': '', 'name': '', 'arguments': ''})
+                    if call.get('id'):
+                        if slot['id'] and slot['id'] != call['id']:
+                            raise bad('Upstream changed tool call ID')
+                        slot['id'] = call['id']
+                    fn = call.get('function') or {}
+                    for field, target in (('name', 'name'), ('arguments', 'arguments')):
+                        value = fn.get(field) or ''
+                        if not isinstance(value, str):
+                            raise bad('Tool name and arguments must be strings')
+                        slot[target] += value
+                        size += len(value)
+                if choice.get('finish_reason'):
+                    if self.finish and self.finish != choice['finish_reason']:
+                        raise bad('Conflicting upstream finish reasons')
+                    self.finish = choice['finish_reason']
+            if size > 8 * 1024 * 1024:
+                raise bad('Upstream output limit exceeded')
+        if self.finish not in ('stop', 'tool_calls', 'length'):
+            raise bad('Missing or unsupported upstream finish reason')
+        allowed = {tool['function']['name'] for tool in self.request.body.get('tools', [])}
+        completed_calls = []
+        ids = set()
+        if self.finish != 'length':
+            for call in self.calls.values():
+                if not isinstance(call['id'], str) or not call['id'] or call['id'] in ids or call['name'] not in allowed:
+                    raise bad('Unknown tool, duplicate or missing call ID')
+                ids.add(call['id'])
+                try:
+                    parsed = json.loads(call['arguments'])
+                except ValueError:
+                    raise bad('Tool arguments are not valid JSON') from None
+                if not isinstance(parsed, dict):
+                    raise bad('Tool arguments must be a JSON object')
+                custom = call['name'] in self.request.custom_tools
+                if custom and not isinstance(parsed.get('input'), str):
+                    raise bad('Custom tool input must be a string')
+                field = 'input' if custom else 'arguments'
+                completed_calls.append({'id': uid('ct_' if custom else 'fc_'),
+                    'type': 'custom_tool_call' if custom else 'function_call', 'call_id': call['id'],
+                    'name': call['name'], field: parsed['input'] if custom else call['arguments'], 'status': 'completed'})
+            if self.finish == 'tool_calls' and not completed_calls:
+                raise bad('Upstream requested tools without a call')
+        for index, item in enumerate(self.items):
+            thinking = item['type'] == 'reasoning'
+            part = item['summary' if thinking else 'content'][0]
+            fields = {'item_id': item['id'], 'output_index': index, 'summary_index' if thinking else 'content_index': 0}
+            yield self.event('response.reasoning_summary_text.done' if thinking else 'response.output_text.done', **fields, text=part['text'])
+            yield self.event('response.reasoning_summary_part.done' if thinking else 'response.content_part.done', **fields, part=dict(part))
+            item['status'] = 'incomplete' if self.finish == 'length' else 'completed'
+            yield self.event('response.output_item.done', output_index=index, item=item)
+        for item in completed_calls:
+            index = len(self.items)
+            self.items.append(item)
+            custom = item['type'] == 'custom_tool_call'
+            field = 'input' if custom else 'arguments'
+            event = 'response.custom_tool_call_input' if custom else 'response.function_call_arguments'
+            yield self.event('response.output_item.added', output_index=index, item=dict(item, status='in_progress', **{field: ''}))
+            yield self.event(event + '.delta', item_id=item['id'], output_index=index, delta=item[field])
+            yield self.event(event + '.done', item_id=item['id'], output_index=index, **{field: item[field]})
+            yield self.event('response.output_item.done', output_index=index, item=item)
+        status = 'incomplete' if self.finish == 'length' else 'completed'
+        self.result = self.response(self.items, status)
+        yield self.event('response.' + status, response=self.result)

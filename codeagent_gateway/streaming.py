@@ -84,6 +84,12 @@ class Output:
                 'usage': {'input_tokens': self.usage['prompt_tokens'], 'output_tokens': self.usage['completion_tokens']}}
 
     def events(self, upstream):
+        if self.request.protocol == 'responses':
+            from .responses_output import ResponsesOutput
+            output = ResponsesOutput(self.request)
+            yield from output.events(upstream)
+            self.result = output.result
+            return
         if self.request.protocol == 'messages':
             from .messages import MessagesOutput
             output = MessagesOutput(self.request)

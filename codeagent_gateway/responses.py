@@ -1,0 +1,80 @@
+"""Stateless Responses request helpers; execution and conversation state stay in the client."""
+import logging
+
+from .errors import require
+from .messages import image_part
+
+LOG = logging.getLogger('codeagent_gateway')
+
+
+def content(value):
+    if isinstance(value, str):
+        return value
+    require(isinstance(value, list), 'Responses content must be text or a block array')
+    parts = []
+    for block in value:
+        require(isinstance(block, dict), 'Invalid Responses content block')
+        kind = block.get('type')
+        if kind in ('input_text', 'output_text', 'text'):
+            require(isinstance(block.get('text'), str), 'Text block requires text')
+            parts.append({'type': 'text', 'text': block['text']})
+        elif kind == 'input_image':
+            url = block.get('image_url')
+            require(not block.get('file_id') and isinstance(url, str), 'Images require image_url; file IDs are unavailable')
+            if url.startswith('data:'):
+                header, sep, data = url.partition(',')
+                require(sep and header.endswith(';base64'), 'Image data URI must contain base64')
+                source = {'type': 'base64', 'media_type': header[5:-7], 'data': data}
+            else:
+                source = {'type': 'url', 'url': url}
+            part = image_part({'source': source})
+            detail = block.get('detail', 'auto')
+            require(detail in ('auto', 'low', 'high'), 'Unsupported image detail')
+            part['image_url']['detail'] = detail
+            parts.append(part)
+        else:
+            require(False, f'Unsupported Responses content block: {kind}')
+    return parts if any(p['type'] == 'image_url' for p in parts) else ''.join(p['text'] for p in parts)
+
+
+def options(raw, body):
+    reasoning = raw.get('reasoning') or {}
+    require(isinstance(reasoning, dict), 'reasoning must be an object')
+    require(set(reasoning) <= {'effort', 'summary'}, 'Unsupported reasoning field')
+    effort = reasoning.get('effort')
+    require(effort in (None, 'none', 'minimal', 'low', 'medium', 'high', 'xhigh'), 'Invalid reasoning.effort')
+    require(reasoning.get('summary') in (None, 'auto', 'concise', 'detailed'), 'Invalid reasoning.summary')
+    if effort is not None:
+        body['reasoning_effort'] = effort
+        body['enable_thinking'] = effort != 'none'
+    text = raw.get('text') or {}
+    require(isinstance(text, dict) and set(text) <= {'format', 'verbosity'}, 'Invalid text options')
+    require(text.get('verbosity') in (None, 'low', 'medium', 'high'), 'Invalid text.verbosity')
+    if text.get('verbosity') is not None:
+        LOG.debug('Responses text.verbosity 为展示提示，内部接口不保证执行')
+    fmt = text.get('format') or {'type': 'text'}
+    require(isinstance(fmt, dict), 'text.format must be an object')
+    kind = fmt.get('type')
+    require(kind in ('text', 'json_object', 'json_schema'), 'Unsupported text.format')
+    if kind == 'json_schema':
+        require(isinstance(fmt.get('name'), str) and fmt['name'], 'JSON schema requires name')
+        require(isinstance(fmt.get('schema'), dict), 'JSON schema requires schema object')
+        require(fmt.get('strict') is None or type(fmt['strict']) is bool, 'strict must be boolean')
+        body['response_format'] = {'type': kind, 'json_schema': {
+            k: fmt[k] for k in ('name', 'schema', 'description', 'strict') if k in fmt}}
+    elif kind == 'json_object':
+        body['response_format'] = {'type': kind}
+    require(raw.get('truncation') in (None, 'disabled'), 'Automatic history truncation is unavailable; use truncation:disabled')
+    body['stream_options'] = {'include_usage': True}
+
+
+def reasoning_text(item):
+    require(not item.get('encrypted_content'), 'Encrypted reasoning cannot be replayed to CodeAgent; send plaintext history')
+    blocks = item.get('content') or item.get('summary') or []
+    require(isinstance(blocks, list), 'Invalid reasoning history')
+    parts = []
+    for block in blocks:
+        require(isinstance(block, dict) and block.get('type') in ('reasoning_text', 'summary_text')
+                and isinstance(block.get('text'), str), 'Invalid reasoning text block')
+        parts.append(block['text'])
+    return ''.join(parts)

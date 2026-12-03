@@ -184,10 +184,7 @@ class Backend:
         body = dict(request.body, model=model)
         if request.protocol != 'chat':
             body.setdefault('max_tokens', self.config.get('max_output_tokens', 4096))
-            if request.protocol == 'messages':
-                body.setdefault('enable_thinking', False)
-            else:
-                body['enable_thinking'] = False
+            body.setdefault('enable_thinking', False)
         else:
             if 'max_output_tokens' in self.config and not any(body.get(k) is not None for k in ('max_tokens', 'max_completion_tokens')):
                 body['max_tokens'] = self.config['max_output_tokens']

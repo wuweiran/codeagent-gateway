@@ -226,7 +226,7 @@ class GatewayTests(unittest.TestCase):
 
     def test_unsupported_state_and_vision_return_errors_before_inference(self):
         for body in ({'previous_response_id': 'old', 'input': 'hi'}, {'store': True, 'input': 'hi'},
-                     {'input': [{'role': 'user', 'content': [{'type': 'input_image', 'image_url': 'https://fixture.invalid/image'}]}]},
+                     {'input': [{'role': 'user', 'content': [{'type': 'input_image', 'file_id': 'file_unsupported'}]}]},
                      {'tools': [{'type': 'web_search'}], 'input': 'hi'}):
             with self.subTest(body=body):
                 status, _ = self.call('/v1/responses', {'model': 'public', **body})
