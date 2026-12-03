@@ -100,7 +100,7 @@ def main(argv=None):
                 print(f'  Claude Code          {base}  （实验性支持）')
                 print('\n完整 API 地址')
                 for label, route in (('Chat Completions', 'chat/completions'), ('Responses', 'responses'),
-                                     ('Messages', 'messages'), ('Models', 'models')):
+                                     ('Messages', 'messages'), ('Token count (估算)', 'messages/count_tokens'), ('Models', 'models')):
                     print(f'  {label:<21}{base}/v1/{route}')
                 print('\nAPI key：填写 local 即可，也接受其他任意值。')
                 print('按 Ctrl+C 停止。排障时使用 start --debug。\n', flush=True)

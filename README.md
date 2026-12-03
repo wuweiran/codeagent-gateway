@@ -70,16 +70,22 @@ python -m codeagent_gateway start
 
 `/v1/messages` 使用独立适配器，支持文本、多轮函数工具调用、流式和非流式返回：
 
-- 转换独立 system、文本块、tool_use 与 tool_result；工具结果保留调用 ID，检查结果是否完整配对、是否重复。失败工具结果附加明确错误标记。仅支持文本工具结果，不把图片静默替换成占位文字。
+- 转换独立 system、文本块、tool_use 与 tool_result；工具结果保留调用 ID，检查结果是否完整配对、是否重复。失败工具结果附加明确错误标记。工具结果支持文本及图片；图片转入紧随工具结果的用户消息，并标注原调用 ID。保留图文内容，不以占位符替代图片。
 - 支持 tool_choice 的 auto / any / none / tool，以及 disable_parallel_tool_use。工具 strict 字段透传；是否执行严格约束由上游决定。
 - 文本实时转为 Messages 内容块事件。工具分片按调用索引收集，支持多个调用交错、名称分片及末块同时包含内容和结束原因。所有工具参数完整验证为 JSON 对象后，再按调用首次出现顺序逐块输出；参数分片被保留，但不是实时工具参数流。不会用空对象替代无效 JSON。
 - 上游流必须有结束原因和 `[DONE]`；工具缺少 ID、ID 冲突、工具未知、JSON 无效或连接中断时明确报错，不补成功 message_stop。长度截断以 max_tokens 结束，丢弃潜在不完整的工具调用。content_filter / refusal 暂以明确错误返回，不伪装成正常回答。
 - 流式请求向上游请求 usage，使用最终用量更新 message_delta。初始 message_start 使用 0 占位；若上游最终仍未提供某个用量字段，保留 0 并输出调试说明，不代表实际零消耗。尚无可靠的内部模型 token 计数器。
 - HTTP 与流内错误使用 Anthropic error 对象类型。上游 HTTP 状态保留，模型请求始终由本机客户端驱动，网关不执行工具。
 
-当前不支持图片、thinking、服务端内置工具、延迟工具、context_management、结构化 output_config/output_format 和 top_k，收到相关请求会明确拒绝。cache_control 仅作为缓存提示忽略，不承诺缓存效果；metadata 不发往推理服务。stop_sequences 会转发，但上游只返回 stop 时无法确定匹配的是哪条停止序列，因此不伪造 stop_sequence。缺少 max_tokens 时暂兼容旧客户端使用默认 4096。
+图片输入支持 URL 和 base64（JPEG/PNG/GIF/WebP），转换为 Chat Completions 的 image_url。网关不下载 URL，不读取本机文件；是否能访问图片、是否具备视觉能力由内部模型服务决定。文件 ID、PDF 和图片输出尚不支持。原有请求体 8 MiB 上限仍适用，包含 base64 编码后的体积。
 
-`/v1/messages/count_tokens` 尚未提供；Claude Code 自动压缩、beta 功能及完整实机流程仍需后续验收。本轮不声称完整 Anthropic API 兼容。
+结构化输出支持 `output_config.format` 或旧版 `output_format` 的 JSON Schema，转换为上游 `response_format.json_schema` 并指定 strict。上游是否支持并遵守 schema 仍需实机确认，网关没有独立 JSON Schema 校验器。
+
+当前不支持 thinking、output_config.effort、服务端内置工具、延迟工具、context_management 和 top_k，收到相关请求会明确拒绝。cache_control 仅作为缓存提示忽略，不承诺缓存效果；metadata 不发往推理服务。stop_sequences 会转发，但上游只返回 stop 时无法确定匹配的是哪条停止序列，因此不伪造 stop_sequence。缺少 max_tokens 时暂兼容旧客户端使用默认 4096。
+
+`POST http://127.0.0.1:8787/v1/messages/count_tokens` 提供**本地文本粗估**：计入系统指令、工具 schema、调用/结果历史及结构化输出 schema，将转换后 JSON 的 UTF-8 字节数按 3 字节/token 折算并加消息开销。它不是 CodeAgent 官方计数，也不是模型 tokenizer；不同语言、代码和模型会产生明显误差，不能保证不超上下文。响应头 `X-CodeAgent-Token-Count: estimated-text-utf8-v1` 和终端提示标明估算；不发起额外模型调用，不用估算值替换推理响应里的 usage。图片计数明确返回不支持，不猜图片 token 数。
+
+Claude Code 自动压缩、beta 功能及完整实机流程仍需后续验收。本轮不声称完整 Anthropic API 兼容。服务端自动压缩暂不实现：LiteLLM 的 polyfill 会额外调用摘要模型并改写推理历史，不是简单的字段转换；当前网关不会偷偷执行这类额外调用。
 
 实现参考：[Anthropic 流式规范](https://platform.claude.com/docs/en/build-with-claude/streaming)、[LiteLLM Messages adapters](https://github.com/BerriAI/litellm/tree/main/litellm/llms/anthropic/messages/adapters)。参考协议和边界处理思路，未复制或引入第三方实现及运行依赖。
 

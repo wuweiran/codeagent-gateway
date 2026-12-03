@@ -1,8 +1,12 @@
-"""Text/function Messages adapter. Protocol reference: Anthropic Messages API.
+"""Messages text, image and function adapter. Protocol reference: Anthropic Messages API.
 
 Independent implementation; no upstream project code is vendored.
 """
+import base64
+import binascii
 import json
+import math
+from urllib.parse import urlsplit
 import logging
 
 from .errors import GatewayError, require
@@ -15,20 +19,77 @@ def text_blocks(value):
     parts = []
     for block in value:
         require(isinstance(block, dict) and block.get('type') == 'text',
-                'Only text and function tools are supported; images and thinking are not yet supported')
+                'This field accepts text blocks only; thinking and other block types are not supported')
         require(isinstance(block.get('text'), str), 'Text block requires text')
         parts.append(block['text'])
     return ''.join(parts)
 
 
+def image_part(block):
+    source = block.get('source')
+    require(isinstance(source, dict), 'Image requires a source object')
+    if source.get('type') == 'base64':
+        media, data = source.get('media_type'), source.get('data')
+        require(media in ('image/jpeg', 'image/png', 'image/gif', 'image/webp'), 'Unsupported image media_type')
+        require(isinstance(data, str) and data, 'Image requires nonempty base64 data')
+        try:
+            base64.b64decode(data, validate=True)
+        except (ValueError, binascii.Error):
+            raise GatewayError('Invalid base64 image data') from None
+        url = f'data:{media};base64,{data}'
+    elif source.get('type') == 'url':
+        url = source.get('url')
+        require(isinstance(url, str), 'Image URL must be a string')
+        parsed = urlsplit(url)
+        require(parsed.scheme in ('http', 'https') and parsed.hostname and not parsed.username and not parsed.password,
+                'Image URL must be HTTP(S) without credentials')
+    else:
+        raise GatewayError('Only base64 and URL image sources are supported; file IDs are unavailable')
+    # The gateway does not fetch the image. The selected upstream model receives the URL/data URI.
+    return {'type': 'image_url', 'image_url': {'url': url}}
+
+
+def user_parts(value):
+    if isinstance(value, str):
+        return [{'type': 'text', 'text': value}]
+    require(isinstance(value, list), 'Content must be text or a block array')
+    parts = []
+    for block in value:
+        require(isinstance(block, dict), 'Invalid content block')
+        if block.get('type') == 'image':
+            parts.append(image_part(block))
+        else:
+            parts.append({'type': 'text', 'text': text_blocks([block])})
+    return parts
+
+
+def packed(parts):
+    return ''.join(p['text'] for p in parts) if all(p['type'] == 'text' for p in parts) else parts
+
+
+def structured_output(raw, body):
+    config = raw.get('output_config') or {}
+    require(isinstance(config, dict) and not set(config) - {'format'},
+            'Only output_config.format is supported; reasoning effort is not yet supported')
+    old, new = raw.get('output_format'), config.get('format')
+    require(not (old is not None and new is not None), 'Use output_format or output_config.format, not both')
+    value = old if old is not None else new
+    if value is not None:
+        require(isinstance(value, dict) and value.get('type') == 'json_schema' and isinstance(value.get('schema'), dict),
+                'Structured output requires type:json_schema and an object schema')
+        body['response_format'] = {'type': 'json_schema', 'json_schema': {
+            'name': 'codeagent_output', 'strict': True, 'schema': value['schema']}}
+
+
 def to_chat(raw):
     require(raw.get('store') is not True, 'Server-side storage is unsupported')
     require(raw.get('n', 1) == 1, 'Messages supports one output per request')
-    for key in ('context_management', 'output_config', 'output_format'):
+    for key in ('context_management',):
         require(not raw.get(key), f'{key} is not yet supported')
     require(not raw.get('thinking') or raw['thinking'] == {'type': 'disabled'},
             'Thinking is not yet supported; disable it for this version')
     body = {'model': raw['model'], 'stream': True, 'stream_options': {'include_usage': True}, 'messages': []}
+    structured_output(raw, body)
     for key in ('temperature', 'top_p', 'max_tokens'):
         if key in raw:
             body[key] = raw[key]
@@ -80,7 +141,7 @@ def to_chat(raw):
             body['messages'].append({'role': role, 'content': content})
             continue
         require(isinstance(content, list), 'Message content must be text or a block array')
-        parts, calls, results = [], [], []
+        parts, calls, results, result_images = [], [], [], []
         seen_text = False
         for block in content:
             require(isinstance(block, dict), 'Invalid content block')
@@ -91,7 +152,14 @@ def to_chat(raw):
                 require(isinstance(call_id, str) and call_id in pending, 'tool_result must reference a pending tool_use exactly once')
                 require(type(block.get('is_error', False)) is bool, 'is_error must be boolean')
                 pending.remove(call_id)
-                text = text_blocks(block.get('content', ''))
+                result_parts = user_parts(block.get('content', ''))
+                images = [p for p in result_parts if p['type'] == 'image_url']
+                text = ''.join(p['text'] for p in result_parts if p['type'] == 'text')
+                if images:
+                    # Chat tool messages cannot portably carry images; attach them to a user turn
+                    # after ALL tool results, explicitly associated with their originating call.
+                    text += '\n[Images attached in the following user message for tool_use_id=' + call_id + ']'
+                    result_images.extend([{'type': 'text', 'text': ('Failed tool result' if block.get('is_error') else 'Tool result') + ' with images, tool_use_id=' + call_id}, *result_parts])
                 if block.get('is_error'):
                     text = 'Tool error: ' + text
                 results.append({'role': 'tool', 'tool_call_id': call_id, 'content': text})
@@ -103,12 +171,14 @@ def to_chat(raw):
                 used.add(call_id)
                 calls.append({'id': call_id, 'type': 'function', 'function': {'name': name, 'arguments': json.dumps(block['input'], ensure_ascii=False)}})
             else:
-                parts.append(text_blocks([block]))
+                parts.extend(user_parts([block]) if role == 'user' else [{'type': 'text', 'text': text_blocks([block])}])
                 seen_text = True
         require(not pending, 'Missing tool_result for preceding tool_use')
         body['messages'].extend(results)
+        if result_images:
+            body['messages'].append({'role': 'user', 'content': result_images})
         if parts or calls:
-            item = {'role': role, 'content': ''.join(parts) if parts else None}
+            item = {'role': role, 'content': packed(parts) if parts else None}
             if calls:
                 item['tool_calls'] = calls
                 pending.update(c['id'] for c in calls)
@@ -241,3 +311,18 @@ def error_body(error):
             'not_found_error' if error.status == 404 else 'request_too_large' if error.status == 413 else
             'rate_limit_error' if error.status == 429 else 'invalid_request_error' if error.status < 500 else 'api_error')
     return {'type': 'error', 'error': {'type': kind, 'message': str(error)}}
+
+
+def estimate_input_tokens(raw):
+    """Offline text-only heuristic, never a model tokenizer or a usage measurement."""
+    require(isinstance(raw, dict) and isinstance(raw.get('model'), str) and raw['model'].strip(), 'model is required')
+    body = to_chat(raw)
+    for message in body['messages']:
+        content = message.get('content')
+        if isinstance(content, list) and any(part.get('type') == 'image_url' for part in content):
+            raise GatewayError('Image token counting requires a model-specific tokenizer; only text estimates are available', 400, 'invalid_request_error')
+    counted = {key: body[key] for key in ('messages', 'tools', 'response_format') if key in body}
+    # Include tool schemas, call/result history and serialization overhead. Different models
+    # tokenize differently: this is a rough sizing hint, not a context-limit guarantee.
+    size = len(json.dumps(counted, ensure_ascii=False, separators=(',', ':')).encode('utf-8'))
+    return max(1, math.ceil(size / 3) + 8 * len(body['messages']))

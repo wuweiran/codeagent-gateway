@@ -14,10 +14,10 @@ from .console import error_text
 from .errors import GatewayError
 from .protocols import parse_request
 from .lifecycle import ResponsePump
-from .messages import error_body
+from .messages import error_body, estimate_input_tokens
 
 LOG = logging.getLogger('codeagent_gateway')
-ROUTES = {'/v1/chat/completions': 'chat', '/v1/messages': 'messages', '/v1/responses': 'responses'}
+ROUTES = {'/v1/chat/completions': 'chat', '/v1/messages': 'messages', '/v1/responses': 'responses', '/v1/messages/count_tokens': 'count_tokens'}
 MAX_BODY = 8 * 1024 * 1024
 
 
@@ -59,7 +59,7 @@ def make_server(backend, key=None, port=8787, max_concurrent=3):
             self.stage('HTTP %s response sent', status)
 
         def failure(self, error):
-            if urlsplit(self.path).path == '/v1/messages':
+            if urlsplit(self.path).path in ('/v1/messages', '/v1/messages/count_tokens'):
                 return self.respond(error.status, error_body(error), headers=error.headers)
             self.respond(error.status, {'type': 'error', 'error': {'type': error.code, 'message': str(error), 'code': error.code, 'param': None}}, headers=error.headers)
 
@@ -105,7 +105,13 @@ def make_server(backend, key=None, port=8787, max_concurrent=3):
                 if len(body) != size:
                     raise GatewayError('Incomplete request body')
                 try:
-                    request = parse_request(protocol, json.loads(body))
+                    raw = json.loads(body)
+                    if protocol == 'count_tokens':
+                        count = estimate_input_tokens(raw)
+                        LOG.info('[%s] token 本地估算=%s（非模型精确计数；仅供上下文规划）', self.request_id, count)
+                        self.respond(200, {'input_tokens': count}, headers={'X-CodeAgent-Token-Count': 'estimated-text-utf8-v1'})
+                        return
+                    request = parse_request(protocol, raw)
                 except (ValueError, KeyError, TypeError, AttributeError):
                     raise GatewayError('Malformed request; check message and tool fields') from None
                 self.stage('request parsed; stream=%s; checking concurrency limit', request.stream)
