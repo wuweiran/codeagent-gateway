@@ -182,7 +182,10 @@ class Backend:
         body = dict(request.body, model=model)
         if request.protocol != 'chat':
             body.setdefault('max_tokens', self.config.get('max_output_tokens', 4096))
-            body['enable_thinking'] = False
+            if request.protocol == 'messages':
+                body.setdefault('enable_thinking', False)
+            else:
+                body['enable_thinking'] = False
         else:
             # CodeAgent exposes a boolean thinking switch, not graded effort (Provider 0.1.9).
             if 'reasoning_effort' in body and 'enable_thinking' not in body:

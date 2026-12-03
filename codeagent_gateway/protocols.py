@@ -30,6 +30,7 @@ class Request:
     body: dict
     stream: bool
     custom_tools: set = field(default_factory=set)
+    context: dict = field(default_factory=dict)
 
 
 def parse_request(protocol, raw):
@@ -44,7 +45,9 @@ def parse_request(protocol, raw):
         return Request(protocol, model, raw, bool(raw.get('stream', False)))
     if protocol == 'messages':
         from .messages import to_chat
-        return Request(protocol, model, to_chat(raw), bool(raw.get('stream', False)))
+        from .context import prepare
+        prepared, metadata = prepare(raw)
+        return Request(protocol, model, to_chat(prepared), bool(raw.get('stream', False)), context=metadata)
     for key in ('previous_response_id', 'conversation', 'background'):
         require(not raw.get(key), f'{key} is unsupported; send complete history with each request')
     require(raw.get('store') is not True, 'Server-side storage is unsupported; use store:false')

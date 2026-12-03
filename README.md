@@ -72,8 +72,8 @@ python -m codeagent_gateway start
 
 - 转换独立 system、文本块、tool_use 与 tool_result；工具结果保留调用 ID，检查结果是否完整配对、是否重复。失败工具结果附加明确错误标记。工具结果支持文本及图片；图片转入紧随工具结果的用户消息，并标注原调用 ID。保留图文内容，不以占位符替代图片。
 - 支持 tool_choice 的 auto / any / none / tool，以及 disable_parallel_tool_use。工具 strict 字段透传；是否执行严格约束由上游决定。
-- 文本实时转为 Messages 内容块事件。工具分片按调用索引收集，支持多个调用交错、名称分片及末块同时包含内容和结束原因。所有工具参数完整验证为 JSON 对象后，再按调用首次出现顺序逐块输出；参数分片被保留，但不是实时工具参数流。不会用空对象替代无效 JSON。
-- 上游流必须有结束原因和 `[DONE]`；工具缺少 ID、ID 冲突、工具未知、JSON 无效或连接中断时明确报错，不补成功 message_stop。长度截断以 max_tokens 结束，丢弃潜在不完整的工具调用。content_filter / refusal 暂以明确错误返回，不伪装成正常回答。
+- 文本实时转为 Messages 内容块事件。工具分片按调用索引收集，支持多个调用交错、名称分片及末块同时包含内容和结束原因。工具 ID、完整工具名和参数首片就绪后开始实时输出当前工具参数；交错的其他调用暂存，当前调用校验结束后按序输出。工具内容块均为暂定结果，客户端必须等待成功 message_stop 后执行；截断或 JSON 错误不补成功结束事件。不会用空对象替代无效 JSON。
+- 上游流必须有结束原因和 `[DONE]`；工具缺少 ID、ID 冲突、工具未知、JSON 无效或连接中断时明确报错，不补成功 message_stop。纯文本长度截断以 max_tokens 结束；若已输出工具参数后发生截断，发送错误并中断，不让客户端把半截调用当作成功。content_filter / refusal 暂以明确错误返回，不伪装成正常回答。
 - 流式请求向上游请求 usage，使用最终用量更新 message_delta。初始 message_start 使用 0 占位；若上游最终仍未提供某个用量字段，保留 0 并输出调试说明，不代表实际零消耗。尚无可靠的内部模型 token 计数器。
 - HTTP 与流内错误使用 Anthropic error 对象类型。上游 HTTP 状态保留，模型请求始终由本机客户端驱动，网关不执行工具。
 
@@ -81,13 +81,42 @@ python -m codeagent_gateway start
 
 结构化输出支持 `output_config.format` 或旧版 `output_format` 的 JSON Schema，转换为上游 `response_format.json_schema` 并指定 strict。上游是否支持并遵守 schema 仍需实机确认，网关没有独立 JSON Schema 校验器。
 
-当前不支持 thinking、output_config.effort、服务端内置工具、延迟工具、context_management 和 top_k，收到相关请求会明确拒绝。cache_control 仅作为缓存提示忽略，不承诺缓存效果；metadata 不发往推理服务。stop_sequences 会转发，但上游只返回 stop 时无法确定匹配的是哪条停止序列，因此不伪造 stop_sequence。缺少 max_tokens 时暂兼容旧客户端使用默认 4096。
+当前不支持 output_config.effort、服务端内置工具、延迟工具和 top_k，收到相关请求会明确拒绝。cache_control 仅作为缓存提示忽略，不承诺缓存效果；metadata 不发往推理服务。stop_sequences 会转发，但上游只返回 stop 时无法确定匹配的是哪条停止序列，因此不伪造 stop_sequence。缺少 max_tokens 时暂兼容旧客户端使用默认 4096。
 
 `POST http://127.0.0.1:8787/v1/messages/count_tokens` 提供**本地文本粗估**：计入系统指令、工具 schema、调用/结果历史及结构化输出 schema，将转换后 JSON 的 UTF-8 字节数按 3 字节/token 折算并加消息开销。它不是 CodeAgent 官方计数，也不是模型 tokenizer；不同语言、代码和模型会产生明显误差，不能保证不超上下文。响应头 `X-CodeAgent-Token-Count: estimated-text-utf8-v1` 和终端提示标明估算；不发起额外模型调用，不用估算值替换推理响应里的 usage。图片计数明确返回不支持，不猜图片 token 数。
 
-Claude Code 自动压缩、beta 功能及完整实机流程仍需后续验收。本轮不声称完整 Anthropic API 兼容。服务端自动压缩暂不实现：LiteLLM 的 polyfill 会额外调用摘要模型并改写推理历史，不是简单的字段转换；当前网关不会偷偷执行这类额外调用。
+Claude Code 自动压缩、beta 功能及完整实机流程仍需后续验收。本轮不声称完整 Anthropic API 兼容。上下文编辑和阈值压缩支持范围见下文，未覆盖全部 Anthropic beta 行为。
 
 实现参考：[Anthropic 流式规范](https://platform.claude.com/docs/en/build-with-claude/streaming)、[LiteLLM Messages adapters](https://github.com/BerriAI/litellm/tree/main/litellm/llms/anthropic/messages/adapters)。参考协议和边界处理思路，未复制或引入第三方实现及运行依赖。
+
+### Thinking（实验性适配）
+
+Messages 支持 `thinking.type` 为 `enabled` / `adaptive` / `disabled`，映射至内部 `enable_thinking` 开关。上游 `reasoning_content`（或字符串 `reasoning`）映射成 thinking_delta；普通文本保持 text_delta。`budget_tokens` 仅校验类型并提示，不作为内部模型的硬限制，adaptive 也不代表实现了 Anthropic 自适应预算。
+
+输出 thinking 使用**空 signature，明确无签名**；不会伪造 Anthropic 签名。下一轮可将该无签名内容回传，网关转换成 assistant.reasoning_content。外部非空签名、redacted_thinking 和供应商专属 thinking_blocks 明确拒绝。实际模型是否接受回传、Claude Code 当前版本是否接受无签名 thinking 仍需实机确认；这不是原生 Claude thinking 的等价实现。
+
+### 上下文管理（实验性适配）
+
+只处理客户端明确提交的编辑，不按模型名自行删除历史，也不持久化会话：
+
+- **客户端摘要回传**：识别 assistant 中的明文 compaction 内容块，使用最后一个摘要替换它之前的历史，并保留后续消息。摘要作为用户上下文传递，原 system 不变。加密摘要和新式顶层 on-demand `compaction` 参数尚不支持。
+- **旧工具结果清理**：支持 `context_management.edits` 中的 `clear_tool_uses_20250919`，包括 `trigger`（input_tokens 或 tool_uses）、`keep`、`exclude_tools`、`clear_at_least`。默认估算达到 100000 token 时保留最近 3 个可清理结果，旧结果换成明确的清理占位文字；调用 ID、调用参数和结果的错误标志保留。`clear_tool_inputs` 仅接受 false。不模拟 LiteLLM 的所有提供商特例。
+- **阈值摘要压缩**：支持 `compact_20260112`，默认估算达到 150000 token，显式阈值最低 50000。额外调用一次当前模型总结完整有效历史（不执行工具、关闭 thinking、摘要输出最多 4096 token），然后用摘要继续原任务。支持 instructions 和 pause_after_compaction；暂停时返回 compaction 内容块与 stop_reason:compaction，不发起后续主推理。压缩必须是 edits 的最后一项。
+- 摘要返回错误、截断、工具调用、空内容或未缩短上下文时整个请求失败，**不静默丢历史、不无限重试**。摘要调用与主调用共用原请求取消控制、并发名额和总时限，日志明确显示额外调用。两次调用已报告的 usage 相加；未报告部分不伪造。
+- 工具清理通过 context_management.applied_edits 返回结果；其中 token 数以及所有 token 触发阈值均为 UTF-8 本地粗估，实际 tokenizer 可能不同。涉及图片的 token 触发/摘要压缩暂拒绝，不把 base64 长度当作图片 token 数。计数接口不会为了估算主动调用摘要模型。
+
+示例（客户端请求字段，不需要改 gateway.json）：
+
+```json
+"context_management": {
+  "edits": [
+    {"type": "clear_tool_uses_20250919", "trigger": {"type": "tool_uses", "value": 20}, "keep": {"type": "tool_uses", "value": 3}},
+    {"type": "compact_20260112", "trigger": {"type": "input_tokens", "value": 100000}, "pause_after_compaction": false}
+  ]
+}
+```
+
+这些是网关实现的兼容子集，不是 CodeAgent 原生能力。自动压缩的摘要质量、模型上下文容量和客户端 beta 行为仍需内网验收。
 
 ## Responses 当前边界
 
