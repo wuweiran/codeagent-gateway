@@ -162,11 +162,6 @@ class MessagesStream:
 
     def events(self, chunks):
         yield self.event('message_start', message=self.owner.message([]))
-        summary = self.owner.request.context.get('summary')
-        if summary:
-            self.content.append({'type': 'compaction', 'content': summary})
-            yield self.event('content_block_start', index=0, content_block=dict(self.content[0]))
-            yield self.event('content_block_stop', index=0)
         finish, total = None, 0
         for chunk in chunks:
             if not isinstance(chunk, dict) or chunk.get('error') or chunk.get('success') is False or chunk.get('type') == 'error':
@@ -216,11 +211,6 @@ class MessagesStream:
             raise bad('Missing or unsupported upstream finish reason')
         yield from self.finish(finish)
         stop = {'stop': 'end_turn', 'length': 'max_tokens', 'tool_calls': 'tool_use'}[finish]
-        if self.owner.request.context.get('paused'):
-            stop = 'compaction'
-        extra = self.owner.request.context.get('summary_usage', {})
-        for key, value in mapped_usage(extra).items():
-            self.owner.usage[key] = self.owner.usage.get(key, 0) + value
         self.owner.result = self.owner.message(self.content, stop)
         fields = {'delta': {'stop_reason': stop, 'stop_sequence': None}, 'usage': dict(self.owner.usage)}
         if self.owner.request.context.get('applied_edits'):

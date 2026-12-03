@@ -85,7 +85,7 @@ python -m codeagent_gateway start
 
 `POST http://127.0.0.1:8787/v1/messages/count_tokens` 提供**本地文本粗估**：计入系统指令、工具 schema、调用/结果历史及结构化输出 schema，将转换后 JSON 的 UTF-8 字节数按 3 字节/token 折算并加消息开销。它不是 CodeAgent 官方计数，也不是模型 tokenizer；不同语言、代码和模型会产生明显误差，不能保证不超上下文。响应头 `X-CodeAgent-Token-Count: estimated-text-utf8-v1` 和终端提示标明估算；不发起额外模型调用，不用估算值替换推理响应里的 usage。图片计数明确返回不支持，不猜图片 token 数。
 
-Claude Code 自动压缩、beta 功能及完整实机流程仍需后续验收。本轮不声称完整 Anthropic API 兼容。上下文编辑和阈值压缩支持范围见下文，未覆盖全部 Anthropic beta 行为。
+Claude Code 自动压缩、beta 功能及完整实机流程仍需后续验收。本轮不声称完整 Anthropic API 兼容。上下文编辑支持范围见下文，未覆盖全部 Anthropic beta 行为。
 
 实现参考：[Anthropic 流式规范](https://platform.claude.com/docs/en/build-with-claude/streaming)、[LiteLLM Messages adapters](https://github.com/BerriAI/litellm/tree/main/litellm/llms/anthropic/messages/adapters)。参考协议和边界处理思路，未复制或引入第三方实现及运行依赖。
 
@@ -101,27 +101,25 @@ Messages 支持 `thinking.type` 为 `enabled` / `adaptive` / `disabled`，映射
 
 ### 上下文管理（实验性适配）
 
-只处理客户端明确提交的编辑，不按模型名自行删除历史，也不持久化会话：
+长对话摘要、自动压缩和 transcript 管理由客户端 harness 负责。网关不额外调用模型生成摘要，不实现 compact_20260112 或 compaction 内容块；收到这些请求明确报错，不静默忽略。客户端生成的普通文本摘要与保留历史按正常消息转换，不自动截断。
 
-- **客户端摘要回传**：识别 assistant 中的明文 compaction 内容块，使用最后一个摘要替换它之前的历史，并保留后续消息。摘要作为用户上下文传递，原 system 不变。加密摘要和新式顶层 on-demand `compaction` 参数尚不支持。
+保留以下客户端明确请求的上下文编辑，不自动触发，不持久化会话：
+
 - **旧思考清理**：支持 `clear_thinking_20251015`，默认保留当前轮；可用 `keep: {"type": "thinking_turns", "value": N}` 保留最近 N 轮（N ≥ 1），或 `keep: "all"` / `{"type": "all"}` 全部保留。纯工具结果回传不另起一轮，普通用户消息开启新轮；只移除过期思考块，保留正文和工具调用。组合策略时须放在第一项。保留下来的思考仍遵循下述签名兼容限制。
 - **旧工具结果清理**：支持 `context_management.edits` 中的 `clear_tool_uses_20250919`，包括 `trigger`（input_tokens 或 tool_uses）、`keep`、`exclude_tools`、`clear_at_least`。默认估算达到 100000 token 时保留最近 3 个可清理结果，旧结果换成明确的清理占位文字；调用 ID、调用参数和结果的错误标志保留。`clear_tool_inputs` 仅接受 false。不模拟 LiteLLM 的所有提供商特例。
-- **阈值摘要压缩**：支持 `compact_20260112`，默认估算达到 150000 token，显式阈值最低 50000。额外调用一次当前模型总结完整有效历史（不执行工具、关闭 thinking、摘要输出最多 4096 token），然后用摘要继续原任务。支持 instructions 和 pause_after_compaction；暂停时返回 compaction 内容块与 stop_reason:compaction，不发起后续主推理。压缩必须是 edits 的最后一项。
-- 摘要返回错误、截断、工具调用、空内容或未缩短上下文时整个请求失败，**不静默丢历史、不无限重试**。摘要调用与主调用共用原请求取消控制、并发名额和总时限，日志明确显示额外调用。两次调用已报告的 usage 相加；未报告部分不伪造。
-- 思考和工具清理通过 context_management.applied_edits 返回结果；其中 token 数以及所有 token 触发阈值均为 UTF-8 本地粗估，实际 tokenizer 可能不同。涉及图片的 token 触发/摘要压缩暂拒绝，不把 base64 长度当作图片 token 数。计数接口不会为了估算主动调用摘要模型。
+- 思考和工具清理通过 context_management.applied_edits 返回结果；其中 token 数以及所有 token 触发阈值均为 UTF-8 本地粗估，实际 tokenizer 可能不同。涉及图片的 token 触发暂拒绝，不把 base64 长度当作图片 token 数。计数接口不会为了估算主动调用摘要模型。
 
 示例（客户端请求字段，不需要改 gateway.json）：
 
 ```json
 "context_management": {
   "edits": [
-    {"type": "clear_tool_uses_20250919", "trigger": {"type": "tool_uses", "value": 20}, "keep": {"type": "tool_uses", "value": 3}},
-    {"type": "compact_20260112", "trigger": {"type": "input_tokens", "value": 100000}, "pause_after_compaction": false}
+    {"type": "clear_tool_uses_20250919", "trigger": {"type": "tool_uses", "value": 20}, "keep": {"type": "tool_uses", "value": 3}}
   ]
 }
 ```
 
-这些是网关实现的兼容子集，不是 CodeAgent 原生能力。自动压缩的摘要质量、模型上下文容量和客户端 beta 行为仍需内网验收。
+这些是网关实现的兼容子集，不是 CodeAgent 原生能力。模型上下文容量和客户端 beta 行为仍需内网验收。
 
 ## Responses 当前边界
 
@@ -196,7 +194,7 @@ Auto 模型：网关保留模型目录中的内部路由元数据，并按实机
 | --- | --- |
 | output_config.format + effort | 可同时提交；schema 转换，顶层 effort 映射 reasoning_effort，不保证所有模型执行精确等级 |
 | thinking enabled/adaptive/disabled、budget_tokens、display | 开关转换，预算提示，显示/隐藏输出；不支持 between_tools；updates 按 omitted 降级 |
-| clear_thinking、clear_tool_uses、compact | 按上述规则执行；不是直接把未知策略丢弃 |
+| clear_thinking、clear_tool_uses | 按上述规则执行；compact 明确拒绝，由 harness 管理摘要 |
 | custom tools、strict、tool_choice、并行调用 | 转换；完整 deferred 定义提前加载，direct caller 可用，examples 写入描述 |
 | cache_control、metadata、service_tier、speed、beta 请求头 | 不作为上游执行能力传递；不承诺缓存、服务优先级或快速模式 |
 | top_k / tool_stream | top_k 校验后转发；流式工具请求默认 tool_stream:true，保留显式或目录默认值 |
@@ -205,8 +203,8 @@ Auto 模型：网关保留模型目录中的内部路由元数据，并按实机
 
 参考来源：[LiteLLM 转换实现](https://github.com/BerriAI/litellm/blob/main/litellm/llms/anthropic/messages/adapters/transformation.py)、[CCR 延迟工具兼容](https://github.com/musistudio/claude-code-router/blob/main/docs/src/content/docs/en/configuration/providers.md#deferred-tool-loading-compatibility)、[claude-code-proxy](https://github.com/1rgs/claude-code-proxy/blob/main/server.py)、[Anthropic thinking](https://platform.claude.com/docs/en/build-with-claude/thinking)、[工具字段参考](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-reference)。没有引入这些项目作为运行依赖。此次为源码审查和本地验证，完整 Claude harness 内网任务仍需实机验收。
 
-Messages 也接受消息数组中的 system/developer 文本指令（developer 按 system 传递，保留消息位置），以及新版 effort-only system 消息（空 content + output_config.effort）。后者校验后按 effort 提示降级，不作为空对话发送，也不打断工具结果配对。客户端摘要回传不会删除摘要之前的 system/developer 指令。未知角色、未知 display 值会在报错中显示索引和实际值，不打印消息正文。
+Messages 也接受消息数组中的 system/developer 文本指令（developer 按 system 传递，保留消息位置），以及新版 effort-only system 消息（空 content + output_config.effort）。后者校验后按 effort 提示降级，不作为空对话发送，也不打断工具结果配对。普通文本摘要按消息原样处理，不触发历史删除。未知角色、未知 display 值会在报错中显示索引和实际值，不打印消息正文。
 
 新版格式依据：[逐轮 effort](https://platform.claude.com/docs/en/build-with-claude/effort-per-message)、[thinking 显示控制](https://platform.claude.com/docs/en/build-with-claude/thinking)。接受这些格式不等于 CodeAgent 原生支持 Anthropic beta 能力。
 
-Messages 用量按标准 OpenAI 计数约定映射：`prompt_tokens` 包含 `prompt_tokens_details.cached_tokens` 时，`input_tokens = prompt_tokens - cached_tokens`，同时返回 `cache_read_input_tokens`，避免重复计数；缺失缓存统计时不猜测。摘要额外调用的用量也按同一规则累计。不推断未提供的缓存创建用量，不改变 Chat Completions 原始 usage。此规则依赖上游遵守标准 OpenAI 计数语义；内部扩展字段未确认前不擅自映射。
+Messages 用量按标准 OpenAI 计数约定映射：`prompt_tokens` 包含 `prompt_tokens_details.cached_tokens` 时，`input_tokens = prompt_tokens - cached_tokens`，同时返回 `cache_read_input_tokens`，避免重复计数；缺失缓存统计时不猜测。不推断未提供的缓存创建用量，不改变 Chat Completions 原始 usage。此规则依赖上游遵守标准 OpenAI 计数语义；内部扩展字段未确认前不擅自映射。

@@ -60,19 +60,6 @@ class ResponsePump:
         _local.control = self.control
         try:
             self.control.check()
-            if request.protocol == 'messages':
-                from .context import compact
-                if compact(backend, request):
-                    from .messages import MessagesOutput
-                    request.context['paused'] = True
-                    output = MessagesOutput(request)
-                    for kind, event in output.events([{'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}]}]):
-                        if request.stream:
-                            self.put('event', (kind, event))
-                    if not request.stream:
-                        self.put('json', output.result)
-                    self.put('done', None)
-                    return
             response = backend.open_completion(request)
             self.control.check()
             if request.protocol == 'chat':
