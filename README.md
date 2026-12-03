@@ -28,7 +28,7 @@ Chat Completions 已改为独立的协议透传通道；Messages / Responses 仍
 python -m codeagent_gateway start
 ```
 
-- 默认自动选择服务，无需了解区域。首次构造服务请求头时依次检查推理地址的 TCP 端口，连接超时 2 秒；选中区域在当前进程缓存，并作为 area 请求头。TCP 连通不代表 TLS、鉴权或模型推理一定成功。
+- 默认自动选择服务，无需了解区域。新登录时保存用户详情返回的有效 region（y/yellow、g/green），自动模式优先使用该区域；旧会话或没有有效 region 时才依次检查推理地址 TCP 端口，连接超时 2 秒。选中区域作为 area 请求头；显式区域配置优先。旧会话可继续使用，无需为此重新登录。TCP 连通不代表 TLS、鉴权或模型推理一定成功。
 - 仅排障时使用 `init --region yellow` 或 `green`。已有配置不会自动修改；此前生成的配置可将 `"region"` 改为 `"auto"`，旧版 `w3.inference_base` 覆盖项需一并删除。
 - `init` 创建本地配置；已有配置不会覆盖。W3 接入逻辑和服务地址已纳入代码，不加载外部 Provider。
 - `start` 自动创建缺失配置、复用或刷新本地会话，必要时提示登录，然后查询模型目录并启动服务。已有配置不会覆盖，目录 404 不会误触发重新登录。
@@ -54,7 +54,7 @@ python -m codeagent_gateway start
 | 工具 | tools/tool_choice/parallel_tool_calls、strict schema、旧 functions/function_call 及工具结果原样传递；流式 arguments 逐段返回 |
 | 生成参数 | temperature、top_p、stop、seed、penalties、logit_bias、max_tokens/max_completion_tokens、n 等保留，不再强制 n=1 |
 | 输出格式 | response_format 的 json_object/json_schema、strict、音频输出设置等传给上游；约束是否生效取决于上游 |
-| 推理 | 不再强制关闭 thinking；保留 reasoning_content 等响应字段。reasoning_effort 参考原 Provider 转换为 enable_thinking 开关后移除；显式 enable_thinking 优先。布尔开关不能保证 high/medium/low 等级语义 |
+| 推理 | 不再强制关闭 thinking；保留 reasoning_content 等响应字段。reasoning_effort 独立保留；没有任何思考控制时兼容补充 enable_thinking，显式开关和模型默认开关优先。布尔开关不能保证 high/medium/low 等级语义 |
 | 响应信息 | 保留原始 ID、时间、模型、多个 choices、拒绝信息、annotations、logprobs、usage 明细、system_fingerprint、service_tier 及扩展字段 |
 | 流式 | 保留各 choice 的 delta、工具参数片段、结束原因、usage chunk；支持 stream_options，检查各 choice 结束及 `[DONE]` |
 | 非流式 | 上游 JSON 响应直接返回；若上游忽略 stream:false 而返回 SSE，则聚合文本、推理、工具调用和 logprobs |
@@ -81,7 +81,7 @@ python -m codeagent_gateway start
 
 结构化输出支持 `output_config.format` 或旧版 `output_format` 的 JSON Schema，转换为上游 `response_format.json_schema` 并指定 strict。上游是否支持并遵守 schema 仍需实机确认，网关没有独立 JSON Schema 校验器。
 
-`output_config.effort` 接受 low / medium / high / xhigh / max（或 null），可与 format 同时使用。内部接口尚未验证分级推理控制，因此等级仅作为提示接受并记录日志，不转发、不伪造 token 预算，也不覆盖 thinking 开关；省略 thinking 时仍默认关闭。`top_k` 接受非负整数，但因上游能力未验证而不转发，并记录降级日志。完整自定义工具的 `defer_loading:true` 降级为提前加载（可能增加上下文），`allowed_callers:["direct"]` 按普通工具处理，`input_examples` 保留在工具描述中。服务端工具搜索、代码执行、container、mcp_servers 仍明确拒绝，不能仅删除字段后假装执行。cache_control 仅作为缓存提示忽略，不承诺缓存效果；metadata 不发往推理服务。stop_sequences 会转发，但上游只返回 stop 时无法确定匹配的是哪条停止序列，因此不伪造 stop_sequence。缺少 max_tokens 时暂兼容旧客户端使用默认 4096。
+`output_config.effort` 接受 low / medium / high / xhigh / max（或 null），可与 format 同时使用。根据官方企业客户端最终发送逻辑，顶层 effort 映射为独立的 reasoning_effort，不伪造 token 预算，也不覆盖 thinking 开关；省略 thinking 时仍默认关闭。接受字段不保证每个模型都执行对应强度，需实机确认。`top_k` 接受非负整数并转发，与官方捕获请求保持一致，采样效果由模型决定。完整自定义工具的 `defer_loading:true` 降级为提前加载（可能增加上下文），`allowed_callers:["direct"]` 按普通工具处理，`input_examples` 保留在工具描述中。服务端工具搜索、代码执行、container、mcp_servers 仍明确拒绝，不能仅删除字段后假装执行。cache_control 仅作为缓存提示忽略，不承诺缓存效果；metadata 不发往推理服务。stop_sequences 会转发，但上游只返回 stop 时无法确定匹配的是哪条停止序列，因此不伪造 stop_sequence。缺少 max_tokens 时暂兼容旧客户端使用默认 4096。
 
 `POST http://127.0.0.1:8787/v1/messages/count_tokens` 提供**本地文本粗估**：计入系统指令、工具 schema、调用/结果历史及结构化输出 schema，将转换后 JSON 的 UTF-8 字节数按 3 字节/token 折算并加消息开销。它不是 CodeAgent 官方计数，也不是模型 tokenizer；不同语言、代码和模型会产生明显误差，不能保证不超上下文。响应头 `X-CodeAgent-Token-Count: estimated-text-utf8-v1` 和终端提示标明估算；不发起额外模型调用，不用估算值替换推理响应里的 usage。图片计数明确返回不支持，不猜图片 token 数。
 
@@ -93,9 +93,11 @@ Claude Code 自动压缩、beta 功能及完整实机流程仍需后续验收。
 
 Messages 支持 `thinking.type` 为 `enabled` / `adaptive` / `disabled`，映射至内部 `enable_thinking` 开关。上游 `reasoning_content`（或字符串 `reasoning`）映射成 thinking_delta；普通文本保持 text_delta。`budget_tokens` 仅校验类型并提示，不作为内部模型的硬限制，adaptive 也不代表实现了 Anthropic 自适应预算。
 
-输出 thinking 使用**空 signature，明确无签名**；不会伪造 Anthropic 签名。下一轮可将该无签名内容回传，网关转换成 assistant.reasoning_content。外部非空签名、redacted_thinking 和供应商专属 thinking_blocks 明确拒绝。实际模型是否接受回传、Claude Code 当前版本是否接受无签名 thinking 仍需实机确认；这不是原生 Claude thinking 的等价实现。
+上游 `thinking: {content, signature}` 转换为 Messages thinking 块及 signature_delta；签名按原值保留，不做本地验证，不生成随机占位签名。没有上游签名的 reasoning_content 使用空 signature。结构化 thinking 与 reasoning 别名同时存在时优先结构化文本，避免重复。
 
-`thinking.display` 支持 `summarized`、`omitted` 和降级处理的 `updates`：前者返回上游已有思考文本，不额外调用摘要模型；后者返回空思考文本和空签名，不泄露隐藏文本，也不具备 Anthropic 加密思考回传能力。`updates` 按 `omitted` 隐藏思考文本并记录降级日志，不伪造独立进度摘要。以上均不改变思考开关；`disabled` 不接受 display。未知 thinking/output_config 子字段的错误会列出字段名。
+下一轮：带非空 signature 的单个 thinking 块恢复为 assistant.thinking 对象，无签名内容恢复为 assistant.reasoning_content。一个 assistant 消息中的多个带签名块或有/无签名混合无法无损表示为单个上游对象，明确拒绝；redacted_thinking 和供应商专属 thinking_blocks 仍未支持。签名是否支持隐藏文本后的回传、模型是否接受该历史形式，仍需实机验证。
+
+`thinking.display` 支持 `summarized`、`omitted` 和降级处理的 `updates`：前者返回上游已有思考文本，不额外调用摘要模型；omitted 返回空思考文本，保留上游已有签名（没有则为空），不泄露隐藏文本；不承诺具备 Anthropic 加密思考回传能力。`updates` 按 `omitted` 隐藏思考文本并记录降级日志，不伪造独立进度摘要。以上均不改变思考开关；`disabled` 不接受 display。未知 thinking/output_config 子字段的错误会列出字段名。
 
 ### 上下文管理（实验性适配）
 
@@ -184,7 +186,7 @@ W3 登录沿用 Provider 的授权、轮询、用户验证和刷新端点；原 
 
 终端支持时自动使用少量状态颜色，无额外依赖；重定向输出或设置 `NO_COLOR` 时使用纯文本。不支持 ANSI 的 Windows 终端也自动回退为纯文本。
 
-Auto 模型：网关保留模型目录中的内部路由元数据，并按实机截图解析 `isAutoRoute` / `autoRouteTo` 和顶层或 `customConfig` 内的 `route_models` 字典条目（两层均支持 JSON 字符串）。排除 classifier，按 large → medium → small 优先选目标，否则使用第一个有效候选。不根据模型名称猜测路由，不要求用户填写别名；调试日志会记录入口模型到实际目标的转换。缺少目标、不可识别路由或自指路由明确报错。已按原版 Provider 截图补齐 `modelParam` 默认参数合并（支持对象及 JSON 字符串）：入口模型 → 实际目标模型 → 客户端请求，后者优先。默认参数仅保留在内部，不要求用户配置，也不允许其注入消息、工具或流式设置。显式思考设置会清理冲突的模型默认值；`reasoning_effort` 转换为内部思考开关后不再重复发送。Chat Completions 未指定思考设置时保留模型默认值，不沿用旧 Umeko 界面的“省略即关闭”约定；Messages 默认关闭、Responses 暂不支持思考的协议行为保持不变。
+Auto 模型：网关保留模型目录中的内部路由元数据，并按实机截图解析 `isAutoRoute` / `autoRouteTo` 和顶层或 `customConfig` 内的 `route_models` 字典条目（两层均支持 JSON 字符串）。排除 classifier，按 large → medium → small 优先选目标，否则使用第一个有效候选。不根据模型名称猜测路由，不要求用户填写别名；调试日志会记录入口模型到实际目标的转换。缺少目标、不可识别路由或自指路由明确报错。已按原版 Provider 截图补齐 `modelParam` 默认参数合并（支持对象及 JSON 字符串）：入口模型 → 实际目标模型 → 客户端请求，后者优先。默认参数仅保留在内部，不要求用户配置，也不允许其注入消息、工具或流式设置。显式思考设置会清理冲突的模型默认值；`reasoning_effort` 作为独立参数保留。各模型的 customConfig.enable_thinking 覆盖该模型 modelParam 开关，customConfig.reasoning_effort 仅补该模型缺省值；再按入口 → 目标 → 客户端合并。网关有意保留客户端显式设置优先，不照搬官方客户端强制覆盖用户开关。Chat Completions 未指定思考设置时保留模型默认值，不沿用旧 Umeko 界面的“省略即关闭”约定；Messages 默认关闭、Responses 暂不支持思考的协议行为保持不变。
 
 ### Claude 请求兼容复查（2026-12-03）
 
@@ -192,13 +194,13 @@ Auto 模型：网关保留模型目录中的内部路由元数据，并按实机
 
 | 字段/行为 | 网关处理及边界 |
 | --- | --- |
-| output_config.format + effort | 可同时提交；schema 转换，effort 校验后降级为提示，不控制精确等级 |
+| output_config.format + effort | 可同时提交；schema 转换，顶层 effort 映射 reasoning_effort，不保证所有模型执行精确等级 |
 | thinking enabled/adaptive/disabled、budget_tokens、display | 开关转换，预算提示，显示/隐藏输出；不支持 between_tools；updates 按 omitted 降级 |
 | clear_thinking、clear_tool_uses、compact | 按上述规则执行；不是直接把未知策略丢弃 |
 | custom tools、strict、tool_choice、并行调用 | 转换；完整 deferred 定义提前加载，direct caller 可用，examples 写入描述 |
 | cache_control、metadata、service_tier、speed、beta 请求头 | 不作为上游执行能力传递；不承诺缓存、服务优先级或快速模式 |
-| top_k | 校验后忽略并记录；不能证明内部采样器支持 |
-| 服务端工具、程序化调用、tool_reference、PDF/file ID、签名/加密思考 | 仍无对应实现，不能无损降级，明确拒绝；不自动执行工具或抓取文件 |
+| top_k / tool_stream | top_k 校验后转发；流式工具请求默认 tool_stream:true，保留显式或目录默认值 |
+| 服务端工具、程序化调用、tool_reference、PDF/file ID、redacted 加密思考 | 仍无对应实现，不能无损降级，明确拒绝；不自动执行工具或抓取文件 |
 | Messages/count_tokens | 共用请求转换和上下文编辑；仅支持文本粗估 |
 
 参考来源：[LiteLLM 转换实现](https://github.com/BerriAI/litellm/blob/main/litellm/llms/anthropic/messages/adapters/transformation.py)、[CCR 延迟工具兼容](https://github.com/musistudio/claude-code-router/blob/main/docs/src/content/docs/en/configuration/providers.md#deferred-tool-loading-compatibility)、[claude-code-proxy](https://github.com/1rgs/claude-code-proxy/blob/main/server.py)、[Anthropic thinking](https://platform.claude.com/docs/en/build-with-claude/thinking)、[工具字段参考](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-reference)。没有引入这些项目作为运行依赖。此次为源码审查和本地验证，完整 Claude harness 内网任务仍需实机验收。
@@ -206,3 +208,5 @@ Auto 模型：网关保留模型目录中的内部路由元数据，并按实机
 Messages 也接受消息数组中的 system/developer 文本指令（developer 按 system 传递，保留消息位置），以及新版 effort-only system 消息（空 content + output_config.effort）。后者校验后按 effort 提示降级，不作为空对话发送，也不打断工具结果配对。客户端摘要回传不会删除摘要之前的 system/developer 指令。未知角色、未知 display 值会在报错中显示索引和实际值，不打印消息正文。
 
 新版格式依据：[逐轮 effort](https://platform.claude.com/docs/en/build-with-claude/effort-per-message)、[thinking 显示控制](https://platform.claude.com/docs/en/build-with-claude/thinking)。接受这些格式不等于 CodeAgent 原生支持 Anthropic beta 能力。
+
+Messages 用量按标准 OpenAI 计数约定映射：`prompt_tokens` 包含 `prompt_tokens_details.cached_tokens` 时，`input_tokens = prompt_tokens - cached_tokens`，同时返回 `cache_read_input_tokens`，避免重复计数；缺失缓存统计时不猜测。摘要额外调用的用量也按同一规则累计。不推断未提供的缓存创建用量，不改变 Chat Completions 原始 usage。此规则依赖上游遵守标准 OpenAI 计数语义；内部扩展字段未确认前不擅自映射。

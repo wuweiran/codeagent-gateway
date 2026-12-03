@@ -157,6 +157,11 @@ class W3Session:
                 returned = detail.get('userAccount') or detail.get('account')
                 require(not returned or isinstance(returned, str) and returned.casefold() == account.casefold(), 'W3 user details belong to a different account')
                 session['department'] = cfg.get('department') or detail.get('departmentPath', '')
+                region = str(detail.get('region', '')).strip().lower()
+                region = {'y': 'yellow', 'g': 'green'}.get(region, region)
+                if region in INFERENCE_HOSTS:
+                    session['region'] = region
+                self.selected_region = None
                 save_session(self.path, session)
                 self.session = session
                 return
@@ -174,6 +179,8 @@ class W3Session:
                 updated = self.token(payload, session['account'])
                 updated['refresh_token'] = updated.get('refresh_token') or session['refresh_token']
                 updated['department'] = session.get('department', '')
+                if session.get('region') in INFERENCE_HOSTS:
+                    updated['region'] = session['region']
                 save_session(self.path, updated)
                 session = updated
             self.session = session
@@ -184,6 +191,10 @@ class W3Session:
             self.selected_region = self.config['region']
             return self.config['inference_base']
         with self.route_lock:
+            account_region = (self.session or {}).get('region')
+            if account_region in INFERENCE_HOSTS:
+                self.selected_region = account_region
+                return INFERENCE_HOSTS[account_region]
             if self.selected_region:
                 return INFERENCE_HOSTS[self.selected_region]
             failures = []
@@ -289,14 +300,24 @@ class W3Session:
         """Merge entry and resolved target defaults without exposing catalog internals."""
         defaults = {}
         for model_id in dict.fromkeys((model, target)):
-            value = self.routes.get(model_id, {}).get('modelParam')
-            if isinstance(value, str):
-                try:
-                    value = json.loads(value)
-                except ValueError:
-                    value = None
-            if isinstance(value, dict):
-                defaults.update(value)
+            row = self.routes.get(model_id, {})
+            def object_value(key):
+                value = row.get(key)
+                if isinstance(value, str):
+                    try:
+                        value = json.loads(value)
+                    except ValueError:
+                        value = None
+                return value if isinstance(value, dict) else {}
+            parameters = object_value('modelParam')
+            custom = object_value('customConfig')
+            parameters = dict(parameters)
+            # Only known generation controls belong in the request, not routing metadata.
+            if type(custom.get('enable_thinking')) is bool:
+                parameters['enable_thinking'] = custom['enable_thinking']
+            if isinstance(custom.get('reasoning_effort'), str):
+                parameters.setdefault('reasoning_effort', custom['reasoning_effort'])
+            defaults.update(parameters)
         return defaults
 
     @staticmethod

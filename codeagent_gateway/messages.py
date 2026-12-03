@@ -78,11 +78,7 @@ def structured_output(raw, body):
     require(effort is None or (isinstance(effort, str) and effort in ('low', 'medium', 'high', 'xhigh', 'max')),
             'output_config.effort must be low, medium, high, xhigh, max or null')
     if effort is not None:
-        # Anthropic effort also applies without thinking. CodeAgent's verified
-        # Provider only exposes a thinking switch, so do not invent a budget,
-        # turn thinking on, or forward an unsupported graded control upstream.
-        logging.getLogger('codeagent_gateway').info(
-            '推理强度 %s 作为提示接受；内部接口未验证分级控制，仍按 thinking 设置执行', effort)
+        body['reasoning_effort'] = effort  # Independent from enable_thinking; backend forwards the requested level.
     old, new = raw.get('output_format'), config.get('format')
     require(not (old is not None and new is not None), 'Use output_format or output_config.format, not both')
     value = old if old is not None else new
@@ -124,7 +120,7 @@ def to_chat(raw):
         require(type(body['max_tokens']) is int and body['max_tokens'] > 0, 'max_tokens must be a positive integer')
     if raw.get('top_k') is not None:
         require(type(raw['top_k']) is int and raw['top_k'] >= 0, 'top_k must be a nonnegative integer')
-        logging.getLogger('codeagent_gateway').info('top_k 未传给内部接口：尚未验证对应采样能力，使用上游默认值')
+        body['top_k'] = raw['top_k']
     if 'stop_sequences' in raw:
         require(isinstance(raw['stop_sequences'], list) and all(isinstance(x, str) for x in raw['stop_sequences']),
                 'stop_sequences must be a string array')
@@ -187,6 +183,8 @@ def to_chat(raw):
             # The beta effort-only system message changes a setting, not the
             # conversation. Like top-level effort, this is advisory for CodeAgent.
             structured_output({'output_config': config}, {})
+            if config.get('effort') is not None:
+                logging.getLogger('codeagent_gateway').debug('逐轮 effort 提示已接收；当前仅顶层 effort 映射到上游')
         if role in ('system', 'developer'):
             instruction = text_blocks(content if content is not None else [])
             if instruction:
@@ -199,15 +197,18 @@ def to_chat(raw):
             body['messages'].append({'role': role, 'content': content})
             continue
         require(isinstance(content, list), 'Message content must be text or a block array')
-        parts, calls, results, result_images, thoughts = [], [], [], [], []
+        parts, calls, results, result_images, thoughts, signed_thoughts = [], [], [], [], [], []
         seen_text = False
         for block in content:
             require(isinstance(block, dict), 'Invalid content block')
             kind = block.get('type')
             if kind == 'thinking':
                 require(role == 'assistant' and isinstance(block.get('thinking'), str), 'Invalid thinking history')
-                require(isinstance(block.get('signature'), str) and not block['signature'], 'Only explicit unsigned thinking from this gateway can be replayed')
-                thoughts.append(block['thinking'])
+                require(isinstance(block.get('signature'), str), 'Thinking history requires an explicit signature string (empty for unsigned)')
+                if block['signature']:
+                    signed_thoughts.append({'content': block['thinking'], 'signature': block['signature']})
+                else:
+                    thoughts.append(block['thinking'])
             elif kind == 'tool_result':
                 require(role == 'user' and not seen_text, 'tool_result must precede user text')
                 call_id = block.get('tool_use_id')
@@ -239,8 +240,11 @@ def to_chat(raw):
         body['messages'].extend(results)
         if result_images:
             body['messages'].append({'role': 'user', 'content': result_images})
-        if parts or calls or thoughts:
+        if parts or calls or thoughts or signed_thoughts:
             item = {'role': role, 'content': packed(parts) if parts else None}
+            if signed_thoughts:
+                require(len(signed_thoughts) == 1 and not thoughts, 'Multiple or mixed signed thinking blocks cannot be represented by upstream thinking object')
+                item['thinking'] = signed_thoughts[0]
             if thoughts:
                 item['reasoning_content'] = ''.join(thoughts)
             if calls:

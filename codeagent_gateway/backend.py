@@ -198,8 +198,8 @@ class Backend:
                     'metadata', 'n'):
             defaults.pop(key, None)
         thinking_keys = ('enable_thinking', 'thinking', 'chat_template_kwargs', 'reasoning')
-        if any(key in body for key in (*thinking_keys, 'reasoning_effort')):
-            for key in (*thinking_keys, 'reasoning_effort'):
+        if any(key in body for key in thinking_keys):
+            for key in thinking_keys:
                 defaults.pop(key, None)
         if any(key in body for key in ('max_tokens', 'max_completion_tokens')):
             defaults.pop('max_tokens', None)
@@ -208,9 +208,11 @@ class Backend:
         # Explicit native thinking controls win over the generic effort alias.
         # Unlike the old Umeko UI, an omitted setting does not mean "off".
         if 'reasoning_effort' in body:
-            effort = body.pop('reasoning_effort')
+            effort = body['reasoning_effort']
             if not any(key in body for key in thinking_keys) and effort is not None:
                 body['enable_thinking'] = bool(effort) and str(effort).strip().casefold() not in ('', 'none', 'off', '无')
+        if body.get('tools') and body.get('stream'):
+            body.setdefault('tool_stream', True)
         url = self.w3.inference_base().rstrip('/') + '/api/v2/chat/completions'
         response = self.transport.open(url, body, self.headers())
         return response

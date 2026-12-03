@@ -7,6 +7,30 @@ def bad(message):
     return GatewayError(message, 502, 'upstream_protocol_error')
 
 
+def mapped_usage(usage):
+    """Standard OpenAI prompt totals include prompt_tokens_details.cached_tokens."""
+    result = {}
+    for source, target in (('prompt_tokens', 'input_tokens'), ('completion_tokens', 'output_tokens')):
+        value = usage.get(source)
+        if value is not None:
+            if type(value) is not int or value < 0:
+                raise bad('Invalid upstream usage')
+            result[target] = value
+    details = usage.get('prompt_tokens_details') or {}
+    if not isinstance(details, dict):
+        raise bad('Invalid upstream prompt token details')
+    cached = details.get('cached_tokens')
+    if cached is not None:
+        if type(cached) is not int or cached < 0:
+            raise bad('Invalid upstream cached token usage')
+        if 'input_tokens' in result:
+            if cached > result['input_tokens']:
+                raise bad('Cached tokens exceed total prompt tokens')
+            result['input_tokens'] -= cached
+            result['cache_read_input_tokens'] = cached
+    return result
+
+
 class MessagesStream:
     def __init__(self, owner):
         self.owner = owner
@@ -15,6 +39,7 @@ class MessagesStream:
         self.calls = {}
         self.deferred = []
         self.ids = set()
+        self.raw_usage = {}
         self.allowed = {t['function']['name'] for t in owner.request.body.get('tools', [])}
 
     def event(self, kind, **fields):
@@ -24,20 +49,20 @@ class MessagesStream:
         if self.active is not None:
             if self.content[self.active]['type'] == 'thinking':
                 yield self.event('content_block_delta', index=self.active,
-                                 delta={'type': 'signature_delta', 'signature': ''})
+                                 delta={'type': 'signature_delta', 'signature': self.content[self.active]['signature']})
             yield self.event('content_block_stop', index=self.active)
             self.active = None
 
-    def text(self, kind, text):
+    def text(self, kind, text, force=False):
         if not isinstance(text, str):
             raise bad('Non-string upstream text/reasoning')
-        if not text:
+        if not text and not force:
             return
-        if kind == 'thinking' and self.owner.request.context.get('omit_thinking'):
-            text = ''  # Keep an unsigned empty block; never leak omitted text into deltas or JSON.
         if self.active is not None and self.content[self.active]['type'] == 'tool_use':
             self.deferred.append((kind, text))
             return
+        if kind == 'thinking' and self.owner.request.context.get('omit_thinking'):
+            text = ''
         if self.active is None or self.content[self.active]['type'] != kind:
             yield from self.close()
             self.active = len(self.content)
@@ -49,6 +74,16 @@ class MessagesStream:
         self.content[self.active][kind] += text
         yield self.event('content_block_delta', index=self.active,
                          delta={'type': 'thinking_delta' if kind == 'thinking' else 'text_delta', kind: text})
+
+    def signature(self, value):
+        if not isinstance(value, str):
+            raise bad('Non-string upstream thinking signature')
+        if self.active is not None and self.content[self.active]['type'] == 'tool_use':
+            self.deferred.append(('signature', value))
+            return
+        if self.active is None or self.content[self.active]['type'] != 'thinking':
+            yield from self.text('thinking', '', force=True)
+        self.content[self.active]['signature'] += value
 
     def emit_tool(self, call):
         if call['block'] is None:
@@ -119,7 +154,10 @@ class MessagesStream:
                 yield from self.close()
         deferred, self.deferred = self.deferred, []
         for kind, text in deferred:
-            yield from self.text(kind, text)
+            if kind == 'signature':
+                yield from self.signature(text)
+            else:
+                yield from self.text(kind, text)
         yield from self.close()
 
     def events(self, chunks):
@@ -136,12 +174,11 @@ class MessagesStream:
             total += len(json.dumps(chunk, ensure_ascii=False).encode())
             if total > 32 * 1024 * 1024:
                 raise bad('Upstream output limit exceeded')
-            for source, target in (('prompt_tokens', 'input_tokens'), ('completion_tokens', 'output_tokens')):
-                value = (chunk.get('usage') or {}).get(source)
-                if value is not None:
-                    if type(value) is not int or value < 0:
-                        raise bad('Invalid upstream usage')
-                    self.owner.usage[target] = value
+            usage = chunk.get('usage') or {}
+            if not isinstance(usage, dict):
+                raise bad('Invalid upstream usage object')
+            self.raw_usage.update({k: v for k, v in usage.items() if v is not None})
+            self.owner.usage.update(mapped_usage(self.raw_usage))
             if not isinstance(chunk.get('choices'), list):
                 raise bad('Upstream is missing choices')
             for choice in chunk['choices']:
@@ -152,11 +189,24 @@ class MessagesStream:
                     raise bad('Upstream is missing message/delta')
                 if delta.get('refusal') or delta.get('function_call') or delta.get('thinking_blocks'):
                     raise bad('Unsupported refusal, legacy tool call or provider-specific thinking blocks')
-                reasoning = delta.get('reasoning_content', delta.get('reasoning', '')) or ''
-                if reasoning:
+                thinking = delta.get('thinking')
+                if thinking is not None:
+                    if not isinstance(thinking, dict):
+                        raise bad('Upstream thinking must be an object')
                     if not self.owner.request.body.get('enable_thinking'):
                         raise bad('Upstream returned thinking while disabled')
-                    yield from self.text('thinking', reasoning)
+                    # The structured form wins over duplicate reasoning aliases.
+                    reasoning = thinking.get('content', delta.get('reasoning_content', delta.get('reasoning', '')))
+                    if reasoning is not None:
+                        yield from self.text('thinking', reasoning)
+                    if 'signature' in thinking:
+                        yield from self.signature(thinking['signature'])
+                else:
+                    reasoning = delta.get('reasoning_content', delta.get('reasoning', '')) or ''
+                    if reasoning:
+                        if not self.owner.request.body.get('enable_thinking'):
+                            raise bad('Upstream returned thinking while disabled')
+                        yield from self.text('thinking', reasoning)
                 yield from self.text('text', delta.get('content') or '')
                 for position, call in enumerate(delta.get('tool_calls') or []):
                     yield from self.tool(call, position, emit=choice.get('finish_reason') != 'length')
@@ -169,9 +219,8 @@ class MessagesStream:
         if self.owner.request.context.get('paused'):
             stop = 'compaction'
         extra = self.owner.request.context.get('summary_usage', {})
-        for source, target in (('prompt_tokens', 'input_tokens'), ('completion_tokens', 'output_tokens')):
-            if type(extra.get(source)) is int and extra[source] >= 0:
-                self.owner.usage[target] += extra[source]
+        for key, value in mapped_usage(extra).items():
+            self.owner.usage[key] = self.owner.usage.get(key, 0) + value
         self.owner.result = self.owner.message(self.content, stop)
         fields = {'delta': {'stop_reason': stop, 'stop_sequence': None}, 'usage': dict(self.owner.usage)}
         if self.owner.request.context.get('applied_edits'):
