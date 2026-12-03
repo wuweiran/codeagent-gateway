@@ -100,10 +100,11 @@ Messages 支持 `thinking.type` 为 `enabled` / `adaptive` / `disabled`，映射
 只处理客户端明确提交的编辑，不按模型名自行删除历史，也不持久化会话：
 
 - **客户端摘要回传**：识别 assistant 中的明文 compaction 内容块，使用最后一个摘要替换它之前的历史，并保留后续消息。摘要作为用户上下文传递，原 system 不变。加密摘要和新式顶层 on-demand `compaction` 参数尚不支持。
+- **旧思考清理**：支持 `clear_thinking_20251015`，默认保留当前轮；可用 `keep: {"type": "thinking_turns", "value": N}` 保留最近 N 轮（N ≥ 1），或 `keep: "all"` / `{"type": "all"}` 全部保留。纯工具结果回传不另起一轮，普通用户消息开启新轮；只移除过期思考块，保留正文和工具调用。组合策略时须放在第一项。保留下来的思考仍遵循下述签名兼容限制。
 - **旧工具结果清理**：支持 `context_management.edits` 中的 `clear_tool_uses_20250919`，包括 `trigger`（input_tokens 或 tool_uses）、`keep`、`exclude_tools`、`clear_at_least`。默认估算达到 100000 token 时保留最近 3 个可清理结果，旧结果换成明确的清理占位文字；调用 ID、调用参数和结果的错误标志保留。`clear_tool_inputs` 仅接受 false。不模拟 LiteLLM 的所有提供商特例。
 - **阈值摘要压缩**：支持 `compact_20260112`，默认估算达到 150000 token，显式阈值最低 50000。额外调用一次当前模型总结完整有效历史（不执行工具、关闭 thinking、摘要输出最多 4096 token），然后用摘要继续原任务。支持 instructions 和 pause_after_compaction；暂停时返回 compaction 内容块与 stop_reason:compaction，不发起后续主推理。压缩必须是 edits 的最后一项。
 - 摘要返回错误、截断、工具调用、空内容或未缩短上下文时整个请求失败，**不静默丢历史、不无限重试**。摘要调用与主调用共用原请求取消控制、并发名额和总时限，日志明确显示额外调用。两次调用已报告的 usage 相加；未报告部分不伪造。
-- 工具清理通过 context_management.applied_edits 返回结果；其中 token 数以及所有 token 触发阈值均为 UTF-8 本地粗估，实际 tokenizer 可能不同。涉及图片的 token 触发/摘要压缩暂拒绝，不把 base64 长度当作图片 token 数。计数接口不会为了估算主动调用摘要模型。
+- 思考和工具清理通过 context_management.applied_edits 返回结果；其中 token 数以及所有 token 触发阈值均为 UTF-8 本地粗估，实际 tokenizer 可能不同。涉及图片的 token 触发/摘要压缩暂拒绝，不把 base64 长度当作图片 token 数。计数接口不会为了估算主动调用摘要模型。
 
 示例（客户端请求字段，不需要改 gateway.json）：
 

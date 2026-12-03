@@ -26,6 +26,46 @@ def number(spec, name, kind, default, minimum=0):
     return value['value']
 
 
+
+def clear_thinking(messages, edit):
+    require(set(edit) <= {'type', 'keep'}, 'Unsupported thinking clearing option')
+    keep = edit.get('keep', {'type': 'thinking_turns', 'value': 1})
+    if keep == 'all' or keep == {'type': 'all'}:
+        return None
+    require(isinstance(keep, dict) and set(keep) == {'type', 'value'}, 'Invalid thinking keep option')
+    count = number(edit, 'keep', 'thinking_turns', 1, 1)
+    turns, turn = [], 0
+    for message in messages:
+        require(isinstance(message, dict), 'Invalid message')
+        content = message.get('content')
+        tool_results_only = isinstance(content, list) and bool(content) and all(
+            isinstance(block, dict) and block.get('type') == 'tool_result' for block in content)
+        if message.get('role') == 'user' and not tool_results_only:
+            turn += 1
+        turns.append(turn)
+    cleared_turns, cleared_tokens = set(), 0
+    for message, message_turn in zip(messages, turns):
+        content = message.get('content')
+        if message.get('role') != 'assistant' or not isinstance(content, list) or message_turn > turn - count:
+            continue
+        retained = []
+        for block in content:
+            if isinstance(block, dict) and block.get('type') in ('thinking', 'redacted_thinking'):
+                field = 'thinking' if block['type'] == 'thinking' else 'data'
+                require(isinstance(block.get(field), str), 'Invalid thinking history')
+                cleared_tokens += estimate(block)
+                cleared_turns.add(message_turn)
+            else:
+                retained.append(block)
+        message['content'] = retained
+    if not cleared_turns:
+        return None
+    messages[:] = [m for m in messages if not (m.get('role') == 'assistant' and m.get('content') == [])]
+    LOG.info('上下文：清理 %s 轮旧思考，保留最近 %s 轮；释放 token 为本地估算', len(cleared_turns), count)
+    return {'type': 'clear_thinking_20251015', 'cleared_thinking_turns': len(cleared_turns),
+            'cleared_input_tokens': cleared_tokens}
+
+
 def prepare(raw):
     raw = copy.deepcopy(raw)
     require(not raw.get('compaction'), 'On-demand compaction is unavailable; use context_management compact_20260112')
@@ -54,11 +94,16 @@ def prepare(raw):
         return raw, meta
     require(isinstance(spec, dict) and set(spec) <= {'edits'} and isinstance(spec.get('edits'), list), 'Invalid context_management.edits')
     compact_seen = False
-    for edit in spec['edits']:
+    for index, edit in enumerate(spec['edits']):
         require(isinstance(edit, dict), 'Invalid context edit')
         kind = edit.get('type')
         require(not compact_seen, 'compact_20260112 must be the last context edit')
-        if kind == 'compact_20260112':
+        if kind == 'clear_thinking_20251015':
+            require(index == 0, 'clear_thinking_20251015 must be the first context edit')
+            applied = clear_thinking(raw['messages'], edit)
+            if applied:
+                meta['applied_edits'].append(applied)
+        elif kind == 'compact_20260112':
             require(set(edit) <= {'type', 'trigger', 'instructions', 'pause_after_compaction'}, 'Unsupported compaction option')
             threshold = number(edit, 'trigger', 'input_tokens', 150000, 50000)
             require(type(edit.get('pause_after_compaction', False)) is bool, 'pause_after_compaction must be boolean')
