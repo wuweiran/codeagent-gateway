@@ -263,7 +263,7 @@ class ChatHTTPTests(unittest.TestCase):
 
     def test_http_429_status_and_retry_after(self):
         self.up.status = 429
-        self.up.payload = {'error': {'message': 'SECRET'}}
+        self.up.payload = {'error': {'message': 'quota exceeded; password=SECRET'}}
         request = urllib.request.Request(f'http://127.0.0.1:{self.gateway.server_port}/v1/chat/completions',
             data=json.dumps({'model': 'real', 'messages': [{'role': 'user', 'content': 'hi'}]}).encode(),
             headers={'Authorization': 'Bearer ' + KEY})

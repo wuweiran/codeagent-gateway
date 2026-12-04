@@ -8,3 +8,6 @@ gateway.json
 .env
 session.json
 session.json.*.tmp
+
+catalog-cache.json
+catalog-cache.json.*.tmp

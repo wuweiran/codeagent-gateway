@@ -1,5 +1,9 @@
 """Outbound HTTP and the built-in CodeAgent service."""
 import json
+import logging
+import threading
+import time
+from email.utils import parsedate_to_datetime
 import http.cookiejar
 import http.client
 import ssl
@@ -9,7 +13,7 @@ import urllib.request
 from urllib.parse import urlsplit
 
 from .errors import GatewayError, require
-from .diagnostics import token_error_summary
+from .diagnostics import token_error_summary, upstream_error_summary
 from .streaming import read_events
 from .defaults import w3_config
 from .w3 import W3Session
@@ -85,6 +89,13 @@ class Transport:
         except urllib.error.HTTPError as error:
             status = error.code
             retry = error.headers.get('Retry-After', '')
+            switch_model = error.headers.get('need-switch-model', '').strip().lower() in ('true', '1')
+            delay = None
+            try:
+                delay = float(retry) if retry.isdecimal() else parsedate_to_datetime(retry).timestamp() - time.time()
+                delay = max(0, delay)
+            except (ValueError, TypeError, OverflowError):
+                pass
             retry_headers = {'Retry-After': retry} if retry.isascii() and retry.isdecimal() and len(retry) <= 6 else {}
             diagnostic = None
             if parsed.path.endswith('/oauth/getToken'):
@@ -93,11 +104,28 @@ class Transport:
                     diagnostic = token_error_summary(raw, body, headers) if len(raw) <= 65536 else 'Error response too large (body omitted).'
                 except (OSError, ValueError):
                     diagnostic = 'Could not read token endpoint error details.'
+            elif parsed.path.endswith('/chat/completions'):
+                try:
+                    raw = error.read(65537)
+                    if len(raw) <= 65536:
+                        diagnostic = upstream_error_summary(raw, body, headers)
+                except (OSError, ValueError):
+                    pass
             error.close()
             # Do not expose raw upstream error bodies: they may contain tokens/prompts.
             failure = GatewayError(f'Upstream HTTP {status}; check model, credentials and service permissions',
                                    status if 400 <= status <= 599 else 502, 'upstream_error', headers=retry_headers)
-            failure.diagnostic = diagnostic
+            if diagnostic and parsed.path.endswith('/chat/completions'):
+                failure.args = (f'Upstream HTTP {status}: {diagnostic}',)
+            if switch_model:
+                failure.args = (str(failure) + '; service requests a different model',)
+                failure.code = 'model_unavailable'
+            elif status == 499:
+                failure.args = ('Upstream cancelled the request (HTTP 499)',)
+                failure.code = 'upstream_cancelled'
+            failure.retry_delay = delay
+            failure.no_retry = switch_model
+            failure.diagnostic = diagnostic if parsed.path.endswith('/oauth/getToken') else None
             raise failure from None
         except (OSError, urllib.error.URLError) as error:
             reason = getattr(error, 'reason', error)
@@ -152,6 +180,8 @@ class Backend:
         require(config.get('backend', 'w3') == 'w3', 'Only CodeAgent is supported; recreate legacy OpenAI configuration with init')
         self.w3 = W3Session(w3_config(config), config_dir / 'session.json', self.transport)
         self.catalog = None
+        self.catalog_checked = 0
+        self.catalog_lock = threading.RLock()
         self.mapping = dict(config.get('models', {}))
         require(isinstance(self.mapping, dict) and all(isinstance(k, str) and isinstance(v, str) and k and v for k, v in self.mapping.items()),
                 'models must map public aliases to actual model IDs')
@@ -165,11 +195,16 @@ class Backend:
         return [dict(row, object='model', created=0, owned_by='codeagent-gateway') for row in rows.values()]
 
     def discover(self):
-        result = self.w3.models()
-        self.catalog = {row['id'] for row in result['data']}
-        return result
+        with self.catalog_lock:
+            result = self.w3.models()
+            self.catalog = {row['id'] for row in result['data']}
+            self.catalog_checked = time.monotonic()
+            return result
 
     def open_completion(self, request):
+        with self.catalog_lock:
+            if self.catalog is not None and time.monotonic() - self.catalog_checked >= 300:
+                self.discover()
         if request.model in self.mapping:
             model = self.mapping[request.model]
         else:
@@ -210,9 +245,27 @@ class Backend:
                 body['enable_thinking'] = bool(effort) and str(effort).strip().casefold() not in ('', 'none', 'off', '无')
         if body.get('tools') and body.get('stream'):
             body.setdefault('tool_stream', True)
-        url = self.w3.inference_base().rstrip('/') + '/api/v2/chat/completions'
-        response = self.transport.open(url, body, self.headers())
-        return response
+        headers = self.headers()
+        url = self.w3.completion_url(entry_model, model)
+        for attempt in range(3):
+            try:
+                return self.transport.open(url, body, headers)
+            except GatewayError as error:
+                # Retry explicit transient HTTP errors only, never ambiguous network
+                # failures or a stream whose response headers have already arrived.
+                if attempt == 2 or error.code != 'upstream_error' or error.status not in (429, 500, 502, 503, 504) or getattr(error, 'no_retry', False):
+                    raise
+                delay = getattr(error, 'retry_delay', None)
+                delay = 2 ** attempt if delay is None else delay
+                if delay > 30:
+                    raise
+                logging.getLogger(__name__).warning('上游 HTTP %s，%.1f 秒后重试（%s/2）', error.status, delay, attempt + 1)
+                control = current_control()
+                if control:
+                    control.cancelled.wait(delay)
+                    control.check()
+                else:
+                    time.sleep(delay)
 
     @staticmethod
     def events(response):

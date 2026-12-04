@@ -214,3 +214,12 @@ Messages 也接受消息数组中的 system/developer 文本指令（developer �
 新版格式依据：[逐轮 effort](https://platform.claude.com/docs/en/build-with-claude/effort-per-message)、[thinking 显示控制](https://platform.claude.com/docs/en/build-with-claude/thinking)。接受这些格式不等于 CodeAgent 原生支持 Anthropic beta 能力。
 
 Messages 用量按标准 OpenAI 计数约定映射：`prompt_tokens` 包含 `prompt_tokens_details.cached_tokens` 时，`input_tokens = prompt_tokens - cached_tokens`，同时返回 `cache_read_input_tokens`，避免重复计数；缺失缓存统计时不猜测。不推断未提供的缓存创建用量，不改变 Chat Completions 原始 usage。此规则依赖上游遵守标准 OpenAI 计数语义；内部扩展字段未确认前不擅自映射。
+
+### 上游可靠性与模型路由
+
+- 部门信息使用 `depart` 和 `x-agent-user-department` 请求头。
+- 模型目录保留服务端原始 `apiBaseUrl`。实际目标模型地址优先于 Auto 入口地址；没有地址时继续使用账号区域主机的 `/api/v2/chat/completions`。目录地址作为完整 base URL，只补 `/chat/completions`；已包含该端点时不重复拼接。仅接受内置 CodeAgent 主机或 w3 配置中明确指定主机的标准 HTTPS 地址，未知主机明确报错，不将 W3 凭据发送过去。字段缺失时不会假装它由服务端返回，也不推断官方客户端是否另外注入过地址。
+- 请求触发模型目录刷新，间隔五分钟；`/v1/models` 和 models 命令主动刷新。成功目录存入配置旁的 `catalog-cache.json`，Windows 使用与会话相同的 DPAPI 保护。临时网络故障或 HTTP 429/500/502/503/504 时，可以使用同账号、同 API 环境、同区域且未超过一天的缓存，并打印提示。认证或权限错误不使用缓存绕过；缓存不包含登录令牌。
+- 推理只对明确返回的 HTTP 429/500/502/503/504 最多重试两次，默认等待 1、2 秒；优先遵循 Retry-After 秒数或 HTTP 日期，等待超过 30 秒则交由客户端处理。等待可取消，计入请求总时限。不重试网络超时、已开始的响应流、普通 4xx，也不自动换模型。客户端 harness 自己可能还有重试，因此端到端次数可能更多。
+- `need-switch-model:true/1` 明确提示模型不可用并停止本层重试；HTTP 499 标记为上游取消，不冒称一定由本地用户触发。
+- HTTP 推理错误读取最多 64 KiB JSON，只提取业务 code/message 等字段，脱敏已知凭据、请求原文、URL 和显式敏感字段，并限长显示。HTML、任意嵌套 data 和原始响应不直接输出；不是完整原文透传。未实现服务端排队协议和连接池。

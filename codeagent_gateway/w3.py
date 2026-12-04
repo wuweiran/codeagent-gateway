@@ -227,15 +227,56 @@ class W3Session:
             self.inference_base()
         version = self.config.get('client_version', '1.2615.01')
         return {'x-auth-token': session['access_token'], 'x-agent-user-account': session['account'],
-                'department': session.get('department', ''), 'x-agent-user-department': session.get('department', ''),
+                'depart': session.get('department', ''), 'x-agent-user-department': session.get('department', ''),
                 'Agent-Type': 'AgentCenter', 'area': region or self.selected_region or ('' if self.config['region'] == 'auto' else self.config['region']), 'plugin-version': 'cli-' + version,
                 'x-agent-client-version': version, 'app-id': self.config['client_id'],
                 'x-innercc-request-kind': 'chat', 'x-error-propagation': 'true', 'X-Language': 'en-us'}
 
+    def completion_url(self, entry, target):
+        base = self.routes.get(target, {}).get('apiBaseUrl') or self.routes.get(entry, {}).get('apiBaseUrl')
+        if not base:
+            return self.inference_base().rstrip('/') + '/api/v2/chat/completions'
+        require(isinstance(base, str), 'Invalid catalog apiBaseUrl')
+        parsed = urlsplit(base)
+        # Only known service hosts or explicitly configured endpoints may receive W3 credentials.
+        trusted = {urlsplit(url).hostname for url in (*INFERENCE_HOSTS.values(),
+                   self.config['api_base'], self.config.get('inference_base', '')) if url}
+        require(parsed.scheme == 'https' and parsed.hostname in trusted and parsed.port in (None, 443)
+                and not parsed.username and not parsed.password and not parsed.query and not parsed.fragment,
+                'Catalog apiBaseUrl is not a trusted CodeAgent HTTPS endpoint')
+        path = parsed.path.rstrip('/')
+        require(not any(part in ('.', '..') for part in path.split('/')), 'Invalid catalog endpoint path')
+        return base.rstrip('/') if path.endswith('/chat/completions') else base.rstrip('/') + '/chat/completions'
+
     def models(self):
-        data = self.transport.json(self.config['api_base'].rstrip('/') + '/chat/modles?checkUserPermission=TRUE', headers=self.headers())
-        routes = {}
-        result = self.catalog(data, routes)
+        headers = self.headers()  # Authenticate first; a cache cannot bypass an expired login.
+        account = self.session.get('account') if self.session else headers.get('x-agent-user-account')
+        identity = {'account': account, 'api_base': self.config['api_base'],
+                    'region': self.selected_region}
+        cache_path = self.path.with_name('catalog-cache.json')
+        try:
+            data = self.transport.json(self.config['api_base'].rstrip('/') + '/chat/modles?checkUserPermission=TRUE', headers=headers)
+            routes = {}
+            result = self.catalog(data, routes)
+        except GatewayError as error:
+            if error.status not in (429, 500, 502, 503, 504) or error.code not in ('upstream_error', 'upstream_connection_error'):
+                raise
+            try:
+                cache = load_session(cache_path)
+                age = time.time() - cache['saved_at']
+                if cache['identity'] != identity or not 0 <= age <= 86400:
+                    raise ValueError()
+                result, routes = cache['result'], cache['routes']
+                if not isinstance(result.get('data'), list) or not isinstance(routes, dict):
+                    raise ValueError()
+            except (GatewayError, OSError, ValueError, TypeError, KeyError, AttributeError):
+                raise error from None
+            logging.getLogger(__name__).warning('模型目录暂不可用，使用 %.0f 分钟前的本地缓存', age / 60)
+        else:
+            try:
+                save_session(cache_path, {'identity': identity, 'saved_at': time.time(), 'result': result, 'routes': routes})
+            except (OSError, GatewayError):
+                logging.getLogger(__name__).warning('无法保存模型目录缓存，本次继续使用最新目录')
         self.routes = routes
         return result
 
@@ -335,7 +376,7 @@ class W3Session:
             if isinstance(model, str) and model.strip():
                 item = {'id': model}
                 if routes is not None and isinstance(row, dict):
-                    routes[model] = {key: row[key] for key in ('isAutoRoute', 'autoRouteTo', 'route_models', 'customConfig', 'modelParam') if key in row}
+                    routes[model] = {key: row[key] for key in ('isAutoRoute', 'autoRouteTo', 'route_models', 'customConfig', 'modelParam', 'apiBaseUrl') if key in row}
                 if isinstance(row, dict):
                     custom = row.get('customConfig', {})
                     if isinstance(custom, str):
