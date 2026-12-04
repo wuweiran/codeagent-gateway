@@ -78,3 +78,18 @@ def reasoning_text(item):
                 and isinstance(block.get('text'), str), 'Invalid reasoning text block')
         parts.append(block['text'])
     return ''.join(parts)
+
+
+def custom_description(tool):
+    description = tool.get('description', '')
+    require(isinstance(description, str), 'Tool description must be text')
+    fmt = tool.get('format')
+    if fmt is None:
+        return description
+    require(isinstance(fmt, dict), 'Custom tool format must be an object')
+    if fmt.get('type') == 'text':
+        return description
+    require(fmt.get('type') == 'grammar' and fmt.get('syntax') in ('lark', 'regex'), 'Unsupported custom tool format')
+    require(isinstance(fmt.get('definition'), str) and fmt['definition'], 'Custom grammar requires definition')
+    return (description + '\n\nThe input string must follow this ' + fmt['syntax'] +
+            ' grammar:\n' + fmt['definition'])

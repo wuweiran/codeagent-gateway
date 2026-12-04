@@ -66,7 +66,7 @@ def parse_request(protocol, raw):
     if limit is not None:
         require(type(limit) is int and limit > 0, 'Output token limit must be a positive integer')
         body['max_tokens'] = limit
-    from .responses import content, options, reasoning_text
+    from .responses import content, options, reasoning_text, custom_description
     options(raw, body)
     custom = set()
     tools = []
@@ -77,15 +77,16 @@ def parse_request(protocol, raw):
             fn = {k: tool[k] for k in ('name', 'description', 'parameters', 'strict') if k in tool}
         elif tool.get('type') == 'custom':
             # Freeform tools are transported as a function with one string argument.
-            # Grammar enforcement remains a client responsibility.
+            # Grammar is a model instruction; the upstream does not enforce it.
             require(isinstance(tool.get('name'), str) and tool['name'], 'Tool name is required')
             custom.add(tool['name'])
-            fn = {'name': tool['name'], 'description': tool.get('description', ''),
+            fn = {'name': tool['name'], 'description': custom_description(tool),
                   'parameters': {'type': 'object', 'properties': {'input': {'type': 'string'}},
                                  'required': ['input'], 'additionalProperties': False}}
         else:
             raise GatewayError('Only function and custom tools are supported; built-in hosted tools are unavailable')
         require(isinstance(fn.get('name'), str) and fn['name'], 'Tool name is required')
+        require(not any(t['function']['name'] == fn['name'] for t in tools), 'Duplicate tool name')
         require(isinstance(fn.get('parameters', {}), dict), 'Tool parameters must be a JSON schema object')
         tools.append({'type': 'function', 'function': fn})
     if tools:

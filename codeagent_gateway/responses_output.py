@@ -185,29 +185,32 @@ class ResponsesOutput(Output):
                 completed_calls.append((item, call.get('output_index')))
             if self.finish == 'tool_calls' and not completed_calls:
                 raise bad('Upstream requested tools without a call')
-        for index, item in enumerate(self.items):
-            if item['type'] not in ('reasoning', 'message'):
-                continue
-            thinking = item['type'] == 'reasoning'
-            part = item['summary' if thinking else 'content'][0]
-            fields = {'item_id': item['id'], 'output_index': index, 'summary_index' if thinking else 'content_index': 0}
-            yield self.event('response.reasoning_summary_text.done' if thinking else 'response.output_text.done', **fields, text=part['text'])
-            yield self.event('response.reasoning_summary_part.done' if thinking else 'response.content_part.done', **fields, part=dict(part))
-            item['status'] = 'incomplete' if self.finish == 'length' else 'completed'
-            yield self.event('response.output_item.done', output_index=index, item=item)
+        buffered_indices = set()
         for item, index in completed_calls:
-            buffered = index is None
-            if buffered:
-                index = len(self.items)
+            if index is None:
+                buffered_indices.add(len(self.items))
                 self.items.append(item)
-            custom = item['type'] == 'custom_tool_call'
-            field = 'input' if custom else 'arguments'
-            event = 'response.custom_tool_call_input' if custom else 'response.function_call_arguments'
-            if buffered:
-                yield self.event('response.output_item.added', output_index=index, item=dict(item, **{field: ''}))
-                yield self.event(event + '.delta', item_id=item['id'], output_index=index, delta=item[field])
-            item['status'] = 'completed'
-            yield self.event(event + '.done', item_id=item['id'], output_index=index, **{field: item[field]})
+        # Codex builds history from output_item.done, so finish in output order.
+        for index, item in enumerate(self.items):
+            if item['type'] in ('reasoning', 'message'):
+                thinking = item['type'] == 'reasoning'
+                part = item['summary' if thinking else 'content'][0]
+                fields = {'item_id': item['id'], 'output_index': index, 'summary_index' if thinking else 'content_index': 0}
+                yield self.event('response.reasoning_summary_text.done' if thinking else 'response.output_text.done', **fields, text=part['text'])
+                yield self.event('response.reasoning_summary_part.done' if thinking else 'response.content_part.done', **fields, part=dict(part))
+                item['status'] = 'incomplete' if self.finish == 'length' else 'completed'
+            else:
+                custom = item['type'] == 'custom_tool_call'
+                field = 'input' if custom else 'arguments'
+                event = 'response.custom_tool_call_input' if custom else 'response.function_call_arguments'
+                fields = {'item_id': item['id'], 'output_index': index}
+                if custom:
+                    fields['call_id'] = item['call_id']
+                if index in buffered_indices:
+                    yield self.event('response.output_item.added', output_index=index, item=dict(item, **{field: ''}))
+                    yield self.event(event + '.delta', **fields, delta=item[field])
+                item['status'] = 'completed'
+                yield self.event(event + '.done', **fields, **{field: item[field]})
             yield self.event('response.output_item.done', output_index=index, item=item)
         status = 'incomplete' if self.finish == 'length' else 'completed'
         self.result = self.response(self.items, status)

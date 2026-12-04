@@ -129,7 +129,7 @@ Responses 已补齐第一批 Codex 适配，仍需 Codex 实机验收：
 - 上游 `thinking.content` / `reasoning_content` / `reasoning` 文本转换为 reasoning item 和 `response.reasoning_summary_*` 流式事件。这里承载上游已经返回的思考文本，不额外调用模型生成摘要，也不承诺 concise/detailed 长度控制。支持明文 reasoning 历史回传，与同轮正文、函数调用合并；不伪造 `encrypted_content`，不支持加密推理或跨协议签名回放。
 - 支持 `text.format` 的 text、json_object、json_schema，转换为 Chat Completions `response_format`；是否严格遵守 schema 依赖上游模型。`text.verbosity` 接受为提示，不保证执行。
 - 支持输入图片的 HTTP(S) URL、base64 data URI，以及工具结果中的图片；网关不下载图片，工具结果图片放入后续 user 消息。file_id、文件和视频输入暂不支持。
-- 普通函数和 custom tools 可多轮回传；校验调用 ID 配对，合并同轮多个调用。custom tools 通过 `{ "input": "..." }` 函数参数转换，不实现 grammar 约束。普通函数工具实时发送参数分片，支持并行调用；ID/名称尚未确定时暂存分片，确定后继续发送。custom 工具仍收齐 JSON 包装并解码后返回原始文本。所有工具仅在上游正常结束且全部参数验证通过后发送完成事件。
+- 普通函数和 custom tools 可多轮回传；校验调用 ID 配对，合并同轮多个调用。custom tools 通过 `{ "input": "..." }` 函数参数转换；提供的 lark/regex grammar 会写入工具说明供模型遵循，不声称上游执行 grammar 约束。普通函数工具实时发送参数分片，支持并行调用；ID/名称尚未确定时暂存分片，确定后继续发送。custom 工具仍收齐 JSON 包装并解码后返回原始文本。所有工具仅在上游正常结束且全部参数验证通过后发送完成事件。
 - 请求上游流式 usage；保留 cached_tokens、reasoning_tokens 明细。Responses 的 input_tokens 保留包含缓存的总输入量（与 Messages 的计数规则不同）；没有 usage 时返回 null，不伪造零消耗。
 - 要求上游 finish_reason 和 SSE `[DONE]` 正常收尾；断流、无效工具参数不发送成功完成事件。纯文本输出长度截断返回 incomplete；已发送函数参数分片后发生截断则明确报错，不发送工具完成或 response.completed。客户端必须等待工具完成事件，不能仅凭 delta 执行工具。
 - 无状态；发送完整历史，使用 `store:false`。不支持 previous_response_id、后台任务、压缩端点、WebSocket、服务端内置工具、Computer Use。自动历史截断明确拒绝，压缩交给客户端 harness。
@@ -233,3 +233,7 @@ Messages 用量按标准 OpenAI 计数约定映射：`prompt_tokens` 包含 `pro
 - 接受客户端 `session-id`（[Codex 源码](https://github.com/openai/codex/blob/main/codex-rs/codex-api/src/requests/headers.rs)）或显式 `x-session-id` 中的有效 UUID，作为上游 `X-session-id`；后者优先。缺失或无效时省略，不把整个进程当成一个会话，不根据提示词或模型猜测。Messages 请求还支持已核对的 VS Code Claude 客户端格式：将 `metadata.user_id` JSON 字符串解析为对象，只提取其中有效 UUID 格式的 `session_id`。优先级为 `x-session-id` → `session-id` → 此 body 字段；不使用 device_id、account_uuid 或 parent_session_id，不转发整个 user_id。缺失、非字符串、非对象、无效 JSON 或超过 4096 字符时忽略此会话来源，不影响正常聊天。
 - 主推理改用 `x-codeagent-request-kind`，默认 `main_conversation`；system/developer 文本包含官方标题模板 `Generate a concise, sentence-case title (3-7 words)` 时为 `title_generation`。这是已知客户端的模板匹配，不声称能识别任意标题请求。推理不再发送 `x-innercc-request-kind:chat`；其余认证和目录请求头保持原有流程。
 - 不伪造 hash3、签名时间戳、kernel-version，也不单独启用排队头。请求头规则依据提供的官方客户端代码片段，服务端实际接收行为仍需内网验证。
+
+Responses 实机联调前补充：参考 LiteLLM 的 custom tool 适配保留 grammar 说明；自定义工具输入仍完整解码后交付，保留原始换行、引号与 Unicode，不将错误 JSON 当成可执行补丁。完成事件按 output_index 顺序发送，与最终 output 数组一致。流式中途失败使用 `response.failed`，保留 response ID、连续 sequence_number 与错误说明；非流式/响应头发出前继续返回正常 HTTP 错误。依据 [Codex SSE 消费端](https://github.com/openai/codex/blob/main/codex-rs/codex-api/src/sse/responses.rs) 与 [错误解析](https://github.com/openai/codex/blob/main/codex-rs/codex-api/src/sse/responses_error.rs)，普通 error 事件并不能让所有自定义错误码被客户端正确处理。
+
+Computer Use 边界：客户端以普通 function/custom 工具提供浏览器、截图、点击等能力时，走现有工具调用及图片回传；视觉操作仍要求所选模型支持图像理解。原生 computer 工具及 computer_call/computer_call_output 暂不支持，网关本身不操作桌面。namespace 工具、服务端 tool_search 和动态工具发现仍未适配，不能声称覆盖 Codex 所有工具模式。

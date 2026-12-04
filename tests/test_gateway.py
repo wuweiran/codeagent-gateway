@@ -206,7 +206,7 @@ class GatewayTests(unittest.TestCase):
         self.upstream.mode = 'truncated'
         status, raw = self.call('/v1/responses', {'model': 'public', 'input': 'hi', 'stream': True})
         self.assertEqual(status, 200)
-        self.assertIn('event: error', raw)
+        self.assertIn('event: response.failed', raw)
         self.assertNotIn('response.completed', raw)
         status, _ = self.call('/v1/responses', {'model': 'public', 'input': 'hi'})
         self.assertEqual(status, 502)

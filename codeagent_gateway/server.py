@@ -90,6 +90,7 @@ def make_server(backend, key=None, port=8787, max_concurrent=3):
             started = time.monotonic()
             LOG.info('[%s] 收到请求 POST %s', self.request_id, path if protocol else '<unsupported route>')
             acquired, streaming, pump = False, False, None
+            response_state, response_sequence = None, 0
             try:
                 if protocol is None:
                     raise GatewayError('Endpoint not supported', 404, 'not_found_error')
@@ -161,6 +162,11 @@ def make_server(backend, key=None, port=8787, max_concurrent=3):
                             self.end_headers()
                             self.close_connection = True
                             streaming = True
+                        if protocol == 'responses':
+                            event = value[1]
+                            response_sequence = event.get('sequence_number', response_sequence) + 1
+                            if event.get('type') == 'response.created':
+                                response_state = dict(event['response'])
                         self.sse(*value)
                     elif kind == 'chat_done':
                         self.wfile.write(b'data: [DONE]\n\n')
@@ -177,7 +183,11 @@ def make_server(backend, key=None, port=8787, max_concurrent=3):
                 error = exc if isinstance(exc, GatewayError) else GatewayError('Unexpected gateway error', 500, 'internal_error')
                 LOG.error('[%s] HTTP %s | %s | %.2fs', self.request_id, error.status, error_text(error), time.monotonic() - started)
                 try:
-                    if streaming:
+                    if streaming and protocol == 'responses':
+                        failed = dict(response_state or {}, status='failed', output=[],
+                                      error={'code': error.code, 'message': str(error)}, incomplete_details=None)
+                        self.sse('response.failed', {'type': 'response.failed', 'sequence_number': response_sequence, 'response': failed})
+                    elif streaming:
                         self.sse(None if protocol == 'chat' else 'error', error_body(error) if protocol == 'messages' else
                                  {'type': 'error', 'error': {'type': error.code, 'message': str(error), 'code': error.code, 'param': None}})
                     else:
