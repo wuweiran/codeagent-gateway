@@ -104,7 +104,7 @@ def to_chat(raw):
     require(display is None or display in ('summarized', 'omitted', 'updates'),
             'Unsupported thinking.display: ' + repr(display)[:80] + '; use summarized, omitted or updates')
     if display == 'updates':
-        logging.getLogger('codeagent_gateway').info('thinking.display=updates 降级为隐藏思考文本；内部接口未提供独立进度摘要')
+        logging.getLogger('codeagent_gateway').debug('thinking.display=updates 使用普通 thinking 流；内部接口未提供独立进度摘要')
     require(display is None or thinking['type'] != 'disabled', 'thinking.display requires thinking enabled')
     if 'budget_tokens' in thinking:
         require(thinking['type'] == 'enabled' and type(thinking['budget_tokens']) is int and thinking['budget_tokens'] > 0,

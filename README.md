@@ -97,7 +97,7 @@ Messages 支持 `thinking.type` 为 `enabled` / `adaptive` / `disabled`，映射
 
 下一轮：带非空 signature 的单个 thinking 块恢复为 assistant.thinking 对象，无签名内容恢复为 assistant.reasoning_content。一个 assistant 消息中的多个带签名块或有/无签名混合无法无损表示为单个上游对象，明确拒绝；redacted_thinking 和供应商专属 thinking_blocks 仍未支持。签名是否支持隐藏文本后的回传、模型是否接受该历史形式，仍需实机验证。
 
-`thinking.display` 支持 `summarized`、`omitted` 和降级处理的 `updates`：前者返回上游已有思考文本，不额外调用摘要模型；omitted 返回空思考文本，保留上游已有签名（没有则为空），不泄露隐藏文本；不承诺具备 Anthropic 加密思考回传能力。`updates` 按 `omitted` 隐藏思考文本并记录降级日志，不伪造独立进度摘要。以上均不改变思考开关；`disabled` 不接受 display。未知 thinking/output_config 子字段的错误会列出字段名。
+`thinking.display` 支持 `summarized`、`omitted` 和降级处理的 `updates`：前者返回上游已有思考文本，不额外调用摘要模型；omitted 返回空思考文本，保留上游已有签名（没有则为空），不泄露隐藏文本；不承诺具备 Anthropic 加密思考回传能力。`updates` 回退为普通 thinking 输出，保留上游已有思考文本，不伪造独立进度摘要；只在 debug 模式记录适配提示。客户端界面是否展示取决于 harness。以上均不改变思考开关；`disabled` 不接受 display。未知 thinking/output_config 子字段的错误会列出字段名。
 
 ### 上下文管理（实验性适配）
 
@@ -199,7 +199,7 @@ Auto 模型：网关保留模型目录中的内部路由元数据，并按实机
 | 字段/行为 | 网关处理及边界 |
 | --- | --- |
 | output_config.format + effort | 可同时提交；schema 转换，顶层 effort 映射 reasoning_effort，不保证所有模型执行精确等级 |
-| thinking enabled/adaptive/disabled、budget_tokens、display | 开关转换，预算提示，显示/隐藏输出；不支持 between_tools；updates 按 omitted 降级 |
+| thinking enabled/adaptive/disabled、budget_tokens、display | 开关转换，预算提示，显示/隐藏输出；不支持 between_tools；updates 回退普通 thinking 输出 |
 | clear_thinking、clear_tool_uses | 按上述规则执行；compact 明确拒绝，由 harness 管理摘要 |
 | custom tools、strict、tool_choice、并行调用 | 转换；完整 deferred 定义提前加载，direct caller 可用，examples 写入描述 |
 | cache_control、metadata、service_tier、speed、beta 请求头 | 不作为上游执行能力传递；不承诺缓存、服务优先级或快速模式 |

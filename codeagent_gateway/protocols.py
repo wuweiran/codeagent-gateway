@@ -48,7 +48,7 @@ def parse_request(protocol, raw):
         from .context import prepare
         prepared, metadata = prepare(raw)
         body = to_chat(prepared)
-        metadata['omit_thinking'] = (prepared.get('thinking') or {}).get('display') in ('omitted', 'updates')
+        metadata['omit_thinking'] = (prepared.get('thinking') or {}).get('display') == 'omitted'
         return Request(protocol, model, body, bool(raw.get('stream', False)), context=metadata)
     require(protocol == 'responses', 'Unknown protocol')
     require(raw.get('n', 1) == 1, 'Only n=1 is supported')
