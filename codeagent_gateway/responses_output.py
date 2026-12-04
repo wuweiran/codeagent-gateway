@@ -15,6 +15,7 @@ class ResponsesOutput(Output):
         self.items = []
         self.slots = {}
         self.raw_usage = {}
+        self.allowed_tools = {t['function']['name'] for t in request.body.get('tools', [])}
 
     def response(self, output, status='completed'):
         usage = None
@@ -57,6 +58,32 @@ class ResponsesOutput(Output):
         item['summary' if thinking else 'content'][0]['text'] += text
         fields = {'item_id': item['id'], 'output_index': index, 'summary_index' if thinking else 'content_index': 0}
         yield self.event('response.reasoning_summary_text.delta' if thinking else 'response.output_text.delta', **fields, delta=text)
+
+    def tool_events(self, call):
+        # Names/IDs may arrive after arguments. Wait for a known function identity;
+        # custom tools still need JSON decoding before their freeform input is exposed.
+        if call['name'] in self.request.custom_tools:
+            return
+        if not call['id'] or call['name'] not in self.allowed_tools:
+            return
+        if 'output_index' not in call:
+            if any(c is not call and c['id'] == call['id'] for c in self.calls.values()):
+                raise bad('Duplicate upstream call ID')
+            call['output_index'] = len(self.items)
+            call['sent'] = 0
+            item = {'id': uid('fc_'), 'type': 'function_call', 'call_id': call['id'],
+                    'name': call['name'], 'arguments': '', 'status': 'in_progress'}
+            self.items.append(item)
+            yield self.event('response.output_item.added', output_index=call['output_index'], item=dict(item))
+        item = self.items[call['output_index']]
+        if item['name'] != call['name'] or item['call_id'] != call['id']:
+            raise bad('Upstream changed an already streamed tool identity')
+        delta = call['arguments'][call['sent']:]
+        if delta:
+            item['arguments'] = call['arguments']
+            call['sent'] = len(call['arguments'])
+            yield self.event('response.function_call_arguments.delta', item_id=item['id'],
+                             output_index=call['output_index'], delta=delta)
 
     def events(self, upstream):
         yield self.event('response.created', response=self.response([], 'in_progress'))
@@ -111,12 +138,15 @@ class ResponsesOutput(Output):
                             raise bad('Upstream changed tool call ID')
                         slot['id'] = call['id']
                     fn = call.get('function') or {}
+                    if 'output_index' in slot and fn.get('name'):
+                        raise bad('Upstream changed an already streamed tool name')
                     for field, target in (('name', 'name'), ('arguments', 'arguments')):
                         value = fn.get(field) or ''
                         if not isinstance(value, str):
                             raise bad('Tool name and arguments must be strings')
                         slot[target] += value
                         size += len(value)
+                    yield from self.tool_events(slot)
                 if choice.get('finish_reason'):
                     if self.finish and self.finish != choice['finish_reason']:
                         raise bad('Conflicting upstream finish reasons')
@@ -125,7 +155,9 @@ class ResponsesOutput(Output):
                 raise bad('Upstream output limit exceeded')
         if self.finish not in ('stop', 'tool_calls', 'length'):
             raise bad('Missing or unsupported upstream finish reason')
-        allowed = {tool['function']['name'] for tool in self.request.body.get('tools', [])}
+        if self.finish == 'length' and any('output_index' in c for c in self.calls.values()):
+            raise bad('Upstream truncated a streamed tool call; no tool completion was emitted')
+        allowed = self.allowed_tools
         completed_calls = []
         ids = set()
         if self.finish != 'length':
@@ -143,12 +175,19 @@ class ResponsesOutput(Output):
                 if custom and not isinstance(parsed.get('input'), str):
                     raise bad('Custom tool input must be a string')
                 field = 'input' if custom else 'arguments'
-                completed_calls.append({'id': uid('ct_' if custom else 'fc_'),
-                    'type': 'custom_tool_call' if custom else 'function_call', 'call_id': call['id'],
-                    'name': call['name'], field: parsed['input'] if custom else call['arguments'], 'status': 'completed'})
+                if 'output_index' in call:
+                    item = self.items[call['output_index']]
+                    item[field] = parsed['input'] if custom else call['arguments']
+                else:
+                    item = {'id': uid('ct_' if custom else 'fc_'),
+                            'type': 'custom_tool_call' if custom else 'function_call', 'call_id': call['id'],
+                            'name': call['name'], field: parsed['input'] if custom else call['arguments'], 'status': 'in_progress'}
+                completed_calls.append((item, call.get('output_index')))
             if self.finish == 'tool_calls' and not completed_calls:
                 raise bad('Upstream requested tools without a call')
         for index, item in enumerate(self.items):
+            if item['type'] not in ('reasoning', 'message'):
+                continue
             thinking = item['type'] == 'reasoning'
             part = item['summary' if thinking else 'content'][0]
             fields = {'item_id': item['id'], 'output_index': index, 'summary_index' if thinking else 'content_index': 0}
@@ -156,14 +195,18 @@ class ResponsesOutput(Output):
             yield self.event('response.reasoning_summary_part.done' if thinking else 'response.content_part.done', **fields, part=dict(part))
             item['status'] = 'incomplete' if self.finish == 'length' else 'completed'
             yield self.event('response.output_item.done', output_index=index, item=item)
-        for item in completed_calls:
-            index = len(self.items)
-            self.items.append(item)
+        for item, index in completed_calls:
+            buffered = index is None
+            if buffered:
+                index = len(self.items)
+                self.items.append(item)
             custom = item['type'] == 'custom_tool_call'
             field = 'input' if custom else 'arguments'
             event = 'response.custom_tool_call_input' if custom else 'response.function_call_arguments'
-            yield self.event('response.output_item.added', output_index=index, item=dict(item, status='in_progress', **{field: ''}))
-            yield self.event(event + '.delta', item_id=item['id'], output_index=index, delta=item[field])
+            if buffered:
+                yield self.event('response.output_item.added', output_index=index, item=dict(item, **{field: ''}))
+                yield self.event(event + '.delta', item_id=item['id'], output_index=index, delta=item[field])
+            item['status'] = 'completed'
             yield self.event(event + '.done', item_id=item['id'], output_index=index, **{field: item[field]})
             yield self.event('response.output_item.done', output_index=index, item=item)
         status = 'incomplete' if self.finish == 'length' else 'completed'

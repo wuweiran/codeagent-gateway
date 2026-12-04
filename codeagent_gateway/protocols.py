@@ -117,7 +117,7 @@ def parse_request(protocol, raw):
                 messages.append({'role': 'user', 'content': images_pending})
                 images_pending = []
             if kind == 'message':
-                require(not pending, 'Missing tool results before the next message')
+                require(not pending or item.get('role') == 'assistant', 'Missing tool results before the next message')
                 messages.append({'role': item.get('role'), 'content': content(item.get('content'))})
             elif kind == 'reasoning':
                 value = reasoning_text(item)
