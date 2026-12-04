@@ -230,6 +230,6 @@ Messages 用量按标准 OpenAI 计数约定映射：`prompt_tokens` 包含 `pro
 - SSE `[DONE]` 后最多额外等待 200 毫秒读取 HTTP 分块结束标志；未能完整收尾就关闭连接，不强行复用。取消控制会在归还连接前解除绑定，避免旧请求取消影响新请求。服务器退出时清理空闲连接。
 - OAuth、模型目录仍走原有传输；启用 `environment_proxy` 时保留原有代理传输，不启用本轮连接池。不新增依赖，不实现 HTTP/2 或请求压缩；复用失败不会触发不确定的请求重放。
 - 每个入站推理请求生成一个 `x-snap-traceid`，网关内部重试复用；每次上游 HTTP 尝试重新生成 16 位十六进制 `x-snap-span-id`。客户端重新发送请求会产生新 traceid，不猜测它是否属于重试。
-- 接受客户端 `session-id`（[Codex 源码](https://github.com/openai/codex/blob/main/codex-rs/codex-api/src/requests/headers.rs)）或显式 `x-session-id` 中的有效 UUID，作为上游 `X-session-id`；后者优先。缺失或无效时省略，不把整个进程当成一个会话，不根据提示词或模型猜测。Claude Code 的自动会话标识提取尚未确认。
+- 接受客户端 `session-id`（[Codex 源码](https://github.com/openai/codex/blob/main/codex-rs/codex-api/src/requests/headers.rs)）或显式 `x-session-id` 中的有效 UUID，作为上游 `X-session-id`；后者优先。缺失或无效时省略，不把整个进程当成一个会话，不根据提示词或模型猜测。Messages 请求还支持已核对的 VS Code Claude 客户端格式：将 `metadata.user_id` JSON 字符串解析为对象，只提取其中有效 UUID 格式的 `session_id`。优先级为 `x-session-id` → `session-id` → 此 body 字段；不使用 device_id、account_uuid 或 parent_session_id，不转发整个 user_id。缺失、非字符串、非对象、无效 JSON 或超过 4096 字符时忽略此会话来源，不影响正常聊天。
 - 主推理改用 `x-codeagent-request-kind`，默认 `main_conversation`；system/developer 文本包含官方标题模板 `Generate a concise, sentence-case title (3-7 words)` 时为 `title_generation`。这是已知客户端的模板匹配，不声称能识别任意标题请求。推理不再发送 `x-innercc-request-kind:chat`；其余认证和目录请求头保持原有流程。
 - 不伪造 hash3、签名时间戳、kernel-version，也不单独启用排队头。请求头规则依据提供的官方客户端代码片段，服务端实际接收行为仍需内网验证。

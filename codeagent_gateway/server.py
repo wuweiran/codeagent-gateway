@@ -113,7 +113,7 @@ def make_server(backend, key=None, port=8787, max_concurrent=3):
                         self.respond(200, {'input_tokens': count}, headers={'X-CodeAgent-Token-Count': 'estimated-text-utf8-v1'})
                         return
                     request = parse_request(protocol, raw)
-                    request.context['session_id'] = session_id(self.headers)
+                    request.context['session_id'] = session_id(self.headers, raw if protocol == 'messages' else None)
                 except (ValueError, KeyError, TypeError, AttributeError):
                     raise GatewayError('Malformed request; check message and tool fields') from None
                 self.stage('request parsed; stream=%s; checking concurrency limit', request.stream)
