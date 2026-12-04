@@ -26,6 +26,8 @@ def read_events(response, require_done=False):
             if lines:
                 value = '\n'.join(lines)
                 if value == '[DONE]':
+                    if hasattr(response, 'finish_stream'):
+                        response.finish_stream()
                     return
                 yield json.loads(value)
             if require_done:
@@ -37,6 +39,8 @@ def read_events(response, require_done=False):
                 value = '\n'.join(lines)
                 lines, size = [], 0
                 if value == '[DONE]':
+                    if hasattr(response, 'finish_stream'):
+                        response.finish_stream()
                     return
                 yield json.loads(value)
         elif line.startswith('data:'):

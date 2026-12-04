@@ -14,6 +14,7 @@ from .console import error_text
 from .errors import GatewayError
 from .protocols import parse_request
 from .lifecycle import ResponsePump
+from .tracing import session_id
 from .messages import error_body, estimate_input_tokens
 
 LOG = logging.getLogger('codeagent_gateway')
@@ -112,6 +113,7 @@ def make_server(backend, key=None, port=8787, max_concurrent=3):
                         self.respond(200, {'input_tokens': count}, headers={'X-CodeAgent-Token-Count': 'estimated-text-utf8-v1'})
                         return
                     request = parse_request(protocol, raw)
+                    request.context['session_id'] = session_id(self.headers)
                 except (ValueError, KeyError, TypeError, AttributeError):
                     raise GatewayError('Malformed request; check message and tool fields') from None
                 self.stage('request parsed; stream=%s; checking concurrency limit', request.stream)
@@ -194,6 +196,13 @@ def make_server(backend, key=None, port=8787, max_concurrent=3):
             self.wfile.write((prefix + 'data: ' + json.dumps(value, ensure_ascii=False) + '\n\n').encode('utf-8'))
             self.wfile.flush()
 
-    server = ThreadingHTTPServer(('127.0.0.1', port), Handler)
+    class GatewayServer(ThreadingHTTPServer):
+        def server_close(self):
+            super().server_close()
+            transport = getattr(backend, 'transport', None)
+            if transport is not None:
+                transport.close()
+
+    server = GatewayServer(('127.0.0.1', port), Handler)
     server.daemon_threads = True
     return server

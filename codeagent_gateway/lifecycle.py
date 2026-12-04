@@ -27,6 +27,11 @@ class RequestControl:
             self.check()
             self.sockets.add(sock)
 
+    def untrack(self, sock):
+        with self.lock:
+            self.sockets.discard(sock)
+            return not self.cancelled.is_set()
+
     def cancel(self):
         with self.lock:
             self.cancelled.set()

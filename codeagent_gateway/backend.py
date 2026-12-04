@@ -3,6 +3,7 @@ import json
 import logging
 import threading
 import time
+import uuid
 from email.utils import parsedate_to_datetime
 import http.cookiejar
 import http.client
@@ -18,6 +19,8 @@ from .streaming import read_events
 from .defaults import w3_config
 from .w3 import W3Session
 from .lifecycle import current_control
+from .connections import ConnectionPool
+from .tracing import request_kind
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -54,12 +57,24 @@ class HTTPSConnection(CancellableConnection, http.client.HTTPSConnection):
 
 
 class HTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, pool=None):
+        super().__init__()
+        self.pool = pool
+
     def http_open(self, request):
+        if self.pool and request.selector.split('?')[0].endswith('/chat/completions') and not request.has_proxy():
+            return self.pool.open(request, lambda: HTTPConnection(request.host, timeout=request.timeout))
         return self.do_open(HTTPConnection, request)
 
 
 class HTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, context=None, pool=None):
+        super().__init__(context=context)
+        self.pool = pool
+
     def https_open(self, request):
+        if self.pool and request.selector.split('?')[0].endswith('/chat/completions') and not request.has_proxy():
+            return self.pool.open(request, lambda: HTTPSConnection(request.host, timeout=request.timeout, context=self._context))
         return self.do_open(HTTPSConnection, request, context=self._context)
 
 
@@ -68,12 +83,17 @@ class Transport:
         context = self.tls = ssl.create_default_context(cafile=config.get('ca_file'))
         self.environment_proxy = config.get('environment_proxy', False)
         self.cookies = http.cookiejar.CookieJar()
-        handlers = [NoRedirect(), urllib.request.HTTPCookieProcessor(self.cookies), HTTPHandler(), HTTPSHandler(context=context)]
+        self.pool = ConnectionPool()
+        pool = None if self.environment_proxy else self.pool
+        handlers = [NoRedirect(), urllib.request.HTTPCookieProcessor(self.cookies), HTTPHandler(pool), HTTPSHandler(context=context, pool=pool)]
         if not config.get('environment_proxy', False):
             handlers.append(urllib.request.ProxyHandler({}))
         self.opener = urllib.request.build_opener(*handlers)
         self.timeout = config.get('timeout', 120)
         require(isinstance(self.timeout, (float, int)) and 0 < self.timeout <= 1800, 'timeout must be 1..1800 seconds')
+
+    def close(self):
+        self.pool.close()
 
     def open(self, url, body=None, headers=None, timeout=None):
         control = current_control()
@@ -127,7 +147,7 @@ class Transport:
             failure.no_retry = switch_model
             failure.diagnostic = diagnostic if parsed.path.endswith('/oauth/getToken') else None
             raise failure from None
-        except (OSError, urllib.error.URLError) as error:
+        except (OSError, urllib.error.URLError, http.client.HTTPException) as error:
             reason = getattr(error, 'reason', error)
             category = ('TLS/certificate failure' if isinstance(reason, ssl.SSLError) else
                         'DNS lookup failure' if isinstance(reason, socket.gaierror) else
@@ -246,8 +266,14 @@ class Backend:
         if body.get('tools') and body.get('stream'):
             body.setdefault('tool_stream', True)
         headers = self.headers()
+        headers.pop('x-innercc-request-kind', None)
+        headers['x-codeagent-request-kind'] = request_kind(body)
+        headers['x-snap-traceid'] = str(uuid.uuid4())
+        if request.context.get('session_id'):
+            headers['X-session-id'] = request.context['session_id']
         url = self.w3.completion_url(entry_model, model)
         for attempt in range(3):
+            headers['x-snap-span-id'] = uuid.uuid4().hex[:16]
             try:
                 return self.transport.open(url, body, headers)
             except GatewayError as error:

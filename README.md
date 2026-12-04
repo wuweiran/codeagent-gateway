@@ -222,4 +222,14 @@ Messages 用量按标准 OpenAI 计数约定映射：`prompt_tokens` 包含 `pro
 - 请求触发模型目录刷新，间隔五分钟；`/v1/models` 和 models 命令主动刷新。成功目录存入配置旁的 `catalog-cache.json`，Windows 使用与会话相同的 DPAPI 保护。临时网络故障或 HTTP 429/500/502/503/504 时，可以使用同账号、同 API 环境、同区域且未超过一天的缓存，并打印提示。认证或权限错误不使用缓存绕过；缓存不包含登录令牌。
 - 推理只对明确返回的 HTTP 429/500/502/503/504 最多重试两次，默认等待 1、2 秒；优先遵循 Retry-After 秒数或 HTTP 日期，等待超过 30 秒则交由客户端处理。等待可取消，计入请求总时限。不重试网络超时、已开始的响应流、普通 4xx，也不自动换模型。客户端 harness 自己可能还有重试，因此端到端次数可能更多。
 - `need-switch-model:true/1` 明确提示模型不可用并停止本层重试；HTTP 499 标记为上游取消，不冒称一定由本地用户触发。
-- HTTP 推理错误读取最多 64 KiB JSON，只提取业务 code/message 等字段，脱敏已知凭据、请求原文、URL 和显式敏感字段，并限长显示。HTML、任意嵌套 data 和原始响应不直接输出；不是完整原文透传。未实现服务端排队协议和连接池。
+- HTTP 推理错误读取最多 64 KiB JSON，只提取业务 code/message 等字段，脱敏已知凭据、请求原文、URL 和显式敏感字段，并限长显示。HTML、任意嵌套 data 和原始响应不直接输出；不是完整原文透传。未实现服务端排队协议。
+
+### 连接复用与请求追踪
+
+- 直连推理使用有上限的 HTTP/1.1 连接池：每个地址最多保留 3 条空闲连接，总共最多 12 条，空闲超过 30 秒或探测到失效时丢弃。连接由单个请求独占；完整读完才可回池，取消、读取失败或未读完的连接直接关闭。服务端关闭连接时正常新建连接，不保证每次都能复用。
+- SSE `[DONE]` 后最多额外等待 200 毫秒读取 HTTP 分块结束标志；未能完整收尾就关闭连接，不强行复用。取消控制会在归还连接前解除绑定，避免旧请求取消影响新请求。服务器退出时清理空闲连接。
+- OAuth、模型目录仍走原有传输；启用 `environment_proxy` 时保留原有代理传输，不启用本轮连接池。不新增依赖，不实现 HTTP/2 或请求压缩；复用失败不会触发不确定的请求重放。
+- 每个入站推理请求生成一个 `x-snap-traceid`，网关内部重试复用；每次上游 HTTP 尝试重新生成 16 位十六进制 `x-snap-span-id`。客户端重新发送请求会产生新 traceid，不猜测它是否属于重试。
+- 接受客户端 `session-id`（[Codex 源码](https://github.com/openai/codex/blob/main/codex-rs/codex-api/src/requests/headers.rs)）或显式 `x-session-id` 中的有效 UUID，作为上游 `X-session-id`；后者优先。缺失或无效时省略，不把整个进程当成一个会话，不根据提示词或模型猜测。Claude Code 的自动会话标识提取尚未确认。
+- 主推理改用 `x-codeagent-request-kind`，默认 `main_conversation`；system/developer 文本包含官方标题模板 `Generate a concise, sentence-case title (3-7 words)` 时为 `title_generation`。这是已知客户端的模板匹配，不声称能识别任意标题请求。推理不再发送 `x-innercc-request-kind:chat`；其余认证和目录请求头保持原有流程。
+- 不伪造 hash3、签名时间戳、kernel-version，也不单独启用排队头。请求头规则依据提供的官方客户端代码片段，服务端实际接收行为仍需内网验证。
