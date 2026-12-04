@@ -38,12 +38,21 @@ def content(value):
 
 
 def options(raw, body):
-    reasoning = raw.get('reasoning') or {}
+    reasoning = raw.get('reasoning')
+    if reasoning is None:
+        reasoning = {}
     require(isinstance(reasoning, dict), 'reasoning must be an object')
-    require(set(reasoning) <= {'effort', 'summary'}, 'Unsupported reasoning field')
+    unknown = set(reasoning) - {'effort', 'summary', 'context'}
+    require(not unknown, 'Unsupported reasoning field: ' + ', '.join(sorted(unknown)))
     effort = reasoning.get('effort')
     require(effort in (None, 'none', 'minimal', 'low', 'medium', 'high', 'xhigh'), 'Invalid reasoning.effort')
     require(reasoning.get('summary') in (None, 'auto', 'concise', 'detailed'), 'Invalid reasoning.summary')
+    require(reasoning.get('context') in (None, 'auto', 'current_turn', 'all_turns'), 'Invalid reasoning.context')
+    # Codex sends context=all_turns. Like LiteLLM's chat bridge, extract only
+    # parameters the upstream understands; context has no chat equivalent.
+    # Keep supplied plaintext history intact rather than silently pruning it.
+    if reasoning.get('context') is not None:
+        LOG.debug('Responses reasoning.context 为上游不支持的提示；保留客户端提供的明文推理历史')
     if effort is not None:
         body['reasoning_effort'] = effort
         body['enable_thinking'] = effort != 'none'

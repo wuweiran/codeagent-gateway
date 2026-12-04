@@ -126,6 +126,7 @@ Messages 支持 `thinking.type` 为 `enabled` / `adaptive` / `disabled`，映射
 Responses 已补齐第一批 Codex 适配，仍需 Codex 实机验收：
 
 - `reasoning.effort` 映射为 `reasoning_effort` 与 `enable_thinking`；不再强制关闭显式请求的思考。强度等级的实际效果依赖内部模型。未指定时仍默认关闭思考。
+- 接受 Codex 的 `reasoning.context`（`auto` / `current_turn` / `all_turns`）。参考 LiteLLM 的 Chat Completions 转换，仅向上游发送可映射参数；context 不透传、不触发历史裁剪，保留客户端提供的明文推理历史，不承诺原生推理上下文控制。未知 reasoning 字段会在错误中列出字段名。
 - 上游 `thinking.content` / `reasoning_content` / `reasoning` 文本转换为 reasoning item 和 `response.reasoning_summary_*` 流式事件。这里承载上游已经返回的思考文本，不额外调用模型生成摘要，也不承诺 concise/detailed 长度控制。支持明文 reasoning 历史回传，与同轮正文、函数调用合并；不伪造 `encrypted_content`，不支持加密推理或跨协议签名回放。
 - 支持 `text.format` 的 text、json_object、json_schema，转换为 Chat Completions `response_format`；是否严格遵守 schema 依赖上游模型。`text.verbosity` 接受为提示，不保证执行。
 - 支持输入图片的 HTTP(S) URL、base64 data URI，以及工具结果中的图片；网关不下载图片，工具结果图片放入后续 user 消息。file_id、文件和视频输入暂不支持。
