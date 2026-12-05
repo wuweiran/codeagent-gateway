@@ -231,7 +231,10 @@ class Backend:
             if self.catalog is None:
                 self.discover()
             if request.model not in self.catalog:
-                raise GatewayError('Unknown model; refresh /v1/models or run models', 404, 'model_not_found')
+                # Quote/escape the requested ID so whitespace, Unicode lookalikes,
+                # and client-side model overrides are visible without logging input.
+                requested = json.dumps(request.model[:256], ensure_ascii=True)
+                raise GatewayError(f'Unknown model {requested}; refresh /v1/models or run models', 404, 'model_not_found')
             model = request.model
         entry_model = model
         model = self.w3.resolve_model(model)
