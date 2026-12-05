@@ -102,3 +102,69 @@ def custom_description(tool):
     require(isinstance(fmt.get('definition'), str) and fmt['definition'], 'Custom grammar requires definition')
     return (description + '\n\nThe input string must follow this ' + fmt['syntax'] +
             ' grammar:\n' + fmt['definition'])
+
+
+def tool_identity(name, namespace=None):
+    """Stable, bounded chat name; retain the original identity for Responses."""
+    import hashlib
+    import re
+    import json
+    require(isinstance(name, str) and bool(name), 'Tool name is required')
+    require(namespace is None or isinstance(namespace, str) and bool(namespace), 'Invalid tool namespace')
+    if namespace is None:
+        return name
+    identity = json.dumps([namespace, name], ensure_ascii=False).encode()
+    prefix = re.sub(r'[^a-zA-Z0-9_-]', '_', namespace + '__' + name)[:43]
+    return prefix + '_' + hashlib.sha256(identity).hexdigest()[:20]
+
+
+def tool_declarations(raw):
+    """Merge Responses Lite declarations by identity, latest definition wins.
+
+    Codex declares changed namespace members incrementally. Other members remain
+    available; developer messages carrying removal notices stay in the history.
+    """
+    definitions, identities = {}, {}
+
+    def add(batch, update=False):
+        require(isinstance(batch, list), 'tools must be an array')
+        seen = set()
+        for declaration in batch:
+            require(isinstance(declaration, dict), 'Invalid tool definition')
+            namespace = None
+            description = ''
+            members = [declaration]
+            if declaration.get('type') == 'namespace':
+                namespace = declaration.get('name')
+                require(isinstance(namespace, str) and bool(namespace), 'Namespace requires name')
+                description = declaration.get('description', '')
+                require(isinstance(description, str), 'Namespace description must be text')
+                members = declaration.get('tools')
+                require(isinstance(members, list), 'Namespace tools must be an array')
+            for member in members:
+                require(isinstance(member, dict), 'Invalid namespace member')
+                require(member.get('type') in ('function', 'custom'),
+                        'Only function and custom tools are supported; built-in hosted tools are unavailable')
+                name = member.get('name')
+                alias = tool_identity(name, namespace)
+                identity = {'name': name, **({'namespace': namespace} if namespace else {})}
+                require(alias not in seen, 'Duplicate tool name')
+                seen.add(alias)
+                require(alias not in identities or identities[alias] == identity, 'Tool name collision')
+                require(update or alias not in definitions, 'Duplicate tool name')
+                tool = dict(member, name=alias)
+                if namespace:
+                    detail = member.get('description', '')
+                    require(isinstance(detail, str), 'Tool description must be text')
+                    tool['description'] = '\n\n'.join(filter(None, [namespace + '.' + name, description, detail]))
+                definitions[alias] = tool
+                identities[alias] = identity
+
+    add(raw.get('tools', []))
+    items = raw.get('input', [])
+    if isinstance(items, list):
+        for item in items:
+            if isinstance(item, dict) and item.get('type') == 'additional_tools':
+                require(item.get('role') in ('developer', 'system'), 'additional_tools requires developer or system role')
+                add(item.get('tools'), update=True)
+    return list(definitions.values()), identities

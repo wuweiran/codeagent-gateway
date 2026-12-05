@@ -66,12 +66,12 @@ def parse_request(protocol, raw):
     if limit is not None:
         require(type(limit) is int and limit > 0, 'Output token limit must be a positive integer')
         body['max_tokens'] = limit
-    from .responses import content, options, reasoning_text, custom_description
+    from .responses import content, options, reasoning_text, custom_description, tool_declarations, tool_identity
     options(raw, body)
     custom = set()
     tools = []
-    require(isinstance(raw.get('tools', []), list), 'tools must be an array')
-    for tool in raw.get('tools', []):
+    declarations, tool_identities = tool_declarations(raw)
+    for tool in declarations:
         require(isinstance(tool, dict), 'Invalid tool definition')
         if tool.get('type') == 'function':
             fn = {k: tool[k] for k in ('name', 'description', 'parameters', 'strict') if k in tool}
@@ -96,7 +96,7 @@ def parse_request(protocol, raw):
         if isinstance(choice, dict):
             require(choice.get('type') in ('function', 'custom'), 'Unsupported tool_choice')
             require(isinstance(choice.get('name'), str) and choice['name'], 'tool_choice requires name')
-            choice = {'type': 'function', 'function': {'name': choice['name']}}
+            choice = {'type': 'function', 'function': {'name': tool_identity(choice['name'], choice.get('namespace'))}}
         else:
             require(choice in ('auto', 'none', 'required'), 'Invalid tool_choice')
         body['tool_choice'] = choice
@@ -113,6 +113,9 @@ def parse_request(protocol, raw):
             require(isinstance(item, dict), 'Responses input items must be objects')
             require(not item.get('encrypted_content'), 'Encrypted input items are unsupported')
             kind = item.get('type', 'message')
+            if kind == 'additional_tools':
+                # Already collected into the upstream tool catalog; not a chat message.
+                continue
             if kind not in ('function_call_output', 'custom_tool_call_output') and images_pending:
                 require(not pending, 'All parallel tool results must precede the next message')
                 messages.append({'role': 'user', 'content': images_pending})
@@ -132,7 +135,7 @@ def parse_request(protocol, raw):
                 seen.add(item['call_id'])
                 value = item.get('arguments', '') if kind == 'function_call' else json.dumps({'input': item['input']})
                 messages.append({'role': 'assistant', 'content': None, 'tool_calls': [
-                    {'id': item['call_id'], 'type': 'function', 'function': {'name': item['name'], 'arguments': arguments(value)}}]})
+                    {'id': item['call_id'], 'type': 'function', 'function': {'name': tool_identity(item['name'], item.get('namespace')), 'arguments': arguments(value)}}]})
             elif kind in ('function_call_output', 'custom_tool_call_output'):
                 require(isinstance(item.get('call_id'), str) and item['call_id'] in pending, 'Tool output requires a matching call_id in history')
                 pending.remove(item['call_id'])
@@ -168,4 +171,4 @@ def parse_request(protocol, raw):
         else:
             merged.append(message)
     body['messages'] = merged
-    return Request(protocol, model, body, raw.get('stream', False), custom, {'response_options': {k: raw[k] for k in ('reasoning', 'text', 'instructions', 'metadata') if k in raw}})
+    return Request(protocol, model, body, raw.get('stream', False), custom, {'tool_identities': tool_identities, 'response_options': {k: raw[k] for k in ('reasoning', 'text', 'instructions', 'metadata') if k in raw}})

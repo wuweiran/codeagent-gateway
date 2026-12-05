@@ -132,10 +132,13 @@ Responses 已补齐第一批 Codex 适配，仍需 Codex 实机验收：
 - 支持输入图片的 HTTP(S) URL、base64 data URI，以及工具结果中的图片；网关不下载图片，工具结果图片放入后续 user 消息。file_id、文件和视频输入暂不支持。
 - 普通函数和 custom tools 可多轮回传；校验调用 ID 配对，合并同轮多个调用。custom tools 通过 `{ "input": "..." }` 函数参数转换；提供的 lark/regex grammar 会写入工具说明供模型遵循，不声称上游执行 grammar 约束。普通函数工具实时发送参数分片，支持并行调用；ID/名称尚未确定时暂存分片，确定后继续发送。custom 工具仍收齐 JSON 包装并解码后返回原始文本。所有工具仅在上游正常结束且全部参数验证通过后发送完成事件。
 - 请求上游流式 usage；保留 cached_tokens、reasoning_tokens 明细。Responses 的 input_tokens 保留包含缓存的总输入量（与 Messages 的计数规则不同）；没有 usage 时返回 null，不伪造零消耗。
+- 支持 Codex Responses Lite 的 `input.additional_tools` 与 namespace 内的 function/custom 工具：按工具身份合并增量声明，后定义覆盖前定义；转换为上游工具列表。命名空间工具使用稳定、长度受限的内部名称，响应及历史回放恢复原始 namespace/name，支持指定工具选择。开发者消息中的工具撤销通知原样保留，由模型遵循，不解析自然语言来删工具；动态工具搜索及托管工具仍未支持。
 - 要求上游 finish_reason 和 SSE `[DONE]` 正常收尾；断流、无效工具参数不发送成功完成事件。纯文本输出长度截断返回 incomplete；已发送函数参数分片后发生截断则明确报错，不发送工具完成或 response.completed。客户端必须等待工具完成事件，不能仅凭 delta 执行工具。
 - 无状态；发送完整历史，使用 `store:false`。不支持 previous_response_id、后台任务、压缩端点、WebSocket、服务端内置工具、Computer Use。自动历史截断明确拒绝，压缩交给客户端 harness。
 
 参考并核对了 [LiteLLM Responses 请求转换](https://github.com/BerriAI/litellm/blob/main/litellm/responses/litellm_completion_transformation/transformation.py)、[流式适配器](https://github.com/BerriAI/litellm/blob/main/litellm/responses/litellm_completion_transformation/streaming_iterator.py)、[Codex 请求定义](https://github.com/openai/codex/blob/main/codex-rs/codex-api/src/common.rs) 和 [历史消息类型](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/models.rs)。独立实现转换逻辑，没有引入 LiteLLM 运行依赖。服务端状态、托管工具等不是本地网关的必备功能；不能以支持这些字段的数量衡量 Codex 适配是否完成。
+
+Responses Lite 的工具声明依据 [Codex 请求样例](https://github.com/openai/codex/blob/main/codex-rs/core/tests/suite/responses_lite.rs) 与 [增量声明实现](https://github.com/openai/codex/blob/main/codex-rs/core/src/context/world_state/top_level_tools.rs)；namespace 展平参考 LiteLLM。已检查的 LiteLLM 转换文件没有直接处理 `additional_tools`，因此不将它宣称为 LiteLLM 已提供的兼容能力。
 
 三个推理接口共用取消与等待处理：
 

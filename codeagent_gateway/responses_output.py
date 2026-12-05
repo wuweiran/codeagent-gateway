@@ -12,6 +12,7 @@ def bad(message):
 class ResponsesOutput(Output):
     def __init__(self, request):
         super().__init__(request)
+        self.tool_identities = request.context.get('tool_identities', {})
         self.items = []
         self.slots = {}
         self.raw_usage = {}
@@ -72,11 +73,12 @@ class ResponsesOutput(Output):
             call['output_index'] = len(self.items)
             call['sent'] = 0
             item = {'id': uid('fc_'), 'type': 'function_call', 'call_id': call['id'],
-                    'name': call['name'], 'arguments': '', 'status': 'in_progress'}
+                    **self.tool_identities.get(call['name'], {'name': call['name']}), 'arguments': '', 'status': 'in_progress'}
             self.items.append(item)
             yield self.event('response.output_item.added', output_index=call['output_index'], item=dict(item))
         item = self.items[call['output_index']]
-        if item['name'] != call['name'] or item['call_id'] != call['id']:
+        if ({k: item[k] for k in ('name', 'namespace') if k in item} !=
+                self.tool_identities.get(call['name'], {'name': call['name']}) or item['call_id'] != call['id']):
             raise bad('Upstream changed an already streamed tool identity')
         delta = call['arguments'][call['sent']:]
         if delta:
@@ -181,7 +183,7 @@ class ResponsesOutput(Output):
                 else:
                     item = {'id': uid('ct_' if custom else 'fc_'),
                             'type': 'custom_tool_call' if custom else 'function_call', 'call_id': call['id'],
-                            'name': call['name'], field: parsed['input'] if custom else call['arguments'], 'status': 'in_progress'}
+                            **self.tool_identities.get(call['name'], {'name': call['name']}), field: parsed['input'] if custom else call['arguments'], 'status': 'in_progress'}
                 completed_calls.append((item, call.get('output_index')))
             if self.finish == 'tool_calls' and not completed_calls:
                 raise bad('Upstream requested tools without a call')
