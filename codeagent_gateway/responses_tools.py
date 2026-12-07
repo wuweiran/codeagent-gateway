@@ -2,6 +2,7 @@
 import json
 from .errors import require
 from .responses import tool_identity
+from .responses_history import SHELL_NAME, shell_definition
 
 SEARCH_NAME = '__gateway_client_tool_search'
 
@@ -21,7 +22,11 @@ def prepare_search(raw):
         for tool in batch:
             require(isinstance(tool, dict), 'Invalid tool definition')
             kind = tool.get('type')
-            if kind == 'tool_search':
+            if kind == 'local_shell':
+                require(not nested and not from_search, 'local_shell must be a top-level tool declaration')
+                require(set(tool) == {'type'}, 'Unsupported local_shell declaration field')
+                result.append(shell_definition())
+            elif kind == 'tool_search':
                 require(not from_search, 'Search results cannot declare another tool search')
                 require(tool.get('execution') == 'client', 'Only client-executed tool search is supported')
                 require(not searches, 'Only one client tool search declaration is supported')
@@ -40,7 +45,7 @@ def prepare_search(raw):
                 if members:
                     result.append(dict(tool, tools=members))
             else:
-                require(tool.get('name') != SEARCH_NAME, 'Reserved tool name')
+                require(tool.get('name') not in (SEARCH_NAME, SHELL_NAME), 'Reserved tool name')
                 require(type(tool.get('defer_loading', False)) is bool, 'defer_loading must be boolean')
                 if not nested and not from_search and tool.get('defer_loading'):
                     deferred_names.add(tool.get('name'))
@@ -83,6 +88,9 @@ def select_tools(raw, body, identities, custom, searches):
     def resolve(ref):
         require(isinstance(ref, dict), 'Invalid tool choice entry')
         kind = ref.get('type')
+        if kind == 'local_shell':
+            require(SHELL_NAME in available, 'Undeclared local_shell tool')
+            return {SHELL_NAME}
         if kind == 'tool_search':
             require(SEARCH_NAME in available and SEARCH_NAME in searches, 'Undeclared tool search')
             return {SEARCH_NAME}

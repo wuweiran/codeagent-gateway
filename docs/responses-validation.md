@@ -56,3 +56,54 @@ Invoke-RestMethod "$base/v1/responses" -Method Post -ContentType 'application/js
 若失败，提供客户端版本、模型 ID、网关请求 ID、状态码及错误正文即可。不要分享密钥、签名载体或业务提示全文。本地模拟已覆盖阶段切换、签名分片及回放、撤销后恢复、搜索后撤销、跨模型和混合推理拒绝；模拟不能替代真实上游行为验收。
 
 实现参考：[LiteLLM reasoning_items](https://github.com/BerriAI/litellm/blob/main/litellm/responses/litellm_completion_transformation/reasoning_items.py)、[Codex 工具撤销通知](https://github.com/openai/codex/blob/8b2a4a40a9fd10b7371ceaaf4d9b3d2cdcdef4df/codex-rs/core/src/context/world_state/top_level_tools.rs)。未引入新运行依赖。
+
+## 补充：phase、agent 消息、配置更新与旧 shell
+
+这四项仅在请求实际携带相应项目时触发；普通终端工具仍沿用 function_call，无需更改 Codex 的 shell_type。
+
+- `partial_answer`：与 commentary/final_answer 一样接受并保留，输入阶段边界和上游输出阶段均支持；没有阶段时不推断。
+- `agent_message`：支持顶层明文项目。Chat 没有原生 agent-message 角色，因此转换为明确标注来源的 user 角色数据消息，JSON 中保留 author、recipient 和原始文本块。它不会被提升为 system/developer 指令；这属于文本适配，不是原生多 agent 身份隔离。加密内容仍拒绝。
+- `configuration_update`：只接受 reasoning.effort。按 input 顺序取最后一次更新，覆盖请求级 effort（Codex 可能固定旧请求档位以复用缓存）；summary/context 保留。控制项不作为对话文本发给模型。不自动开启目录的 supports_reasoning_effort_updates，因为目前目录没有经过上游验证的可选档位；已经发送该项目的客户端可直接使用。
+- `local_shell`：tools 中声明 `{"type":"local_shell"}` 后，桥接为上游函数。上游参数完整校验通过后输出 local_shell_call，由客户端执行；网关不执行命令。支持强制选择和 allowed_tools。历史中的 completed local_shell_call 与 function_call_output 按 call_id 配对，也接受旧 local_shell_call_output 的 id。command 必须为 argv 数组；保留 timeout_ms、working_directory、env、user。不完整、缺少结果或加密调用明确拒绝。
+
+### 请本地 agent 运行的最小回归
+
+以下每组作为独立请求的 `input`，外层加真实 `model` 和 `store:false`，POST `/v1/responses`。这些请求只提供历史，不要求实际执行命令。预期均通过解析并进入上游，而不是 parse_request 阶段 400；上游业务错误需另行分析。
+
+阶段：
+```json
+[
+  {"type":"message","role":"assistant","phase":"partial_answer","content":"目前已确认第一步。"},
+  {"type":"message","role":"user","content":"请简短回复收到。"}
+]
+```
+
+子 agent 消息：
+```json
+[
+  {"type":"agent_message","author":"subagent","recipient":"root","content":[{"type":"input_text","text":"已检查文件，无需修改。"}]},
+  {"type":"message","role":"user","content":"请复述子 agent 的结论。"}
+]
+```
+
+配置更新（外层可同时放 `"reasoning":{"effort":"high"}`，检查实际生效的是 none）：
+```json
+[
+  {"type":"configuration_update","reasoning":{"effort":"low"}},
+  {"type":"configuration_update","reasoning":{"effort":"none"}},
+  {"type":"message","role":"user","content":"请简短回复收到。"}
+]
+```
+
+旧 shell 历史与结果：
+```json
+[
+  {"type":"local_shell_call","call_id":"call_shell_1","status":"completed","action":{"type":"exec","command":["echo","hello"]}},
+  {"type":"function_call_output","call_id":"call_shell_1","output":"hello"},
+  {"type":"message","role":"user","content":"刚才命令输出是什么？"}
+]
+```
+
+shell 生成路径可另外用 `tools:[{"type":"local_shell"}]`、`tool_choice:{"type":"local_shell"}`，要求生成 `echo hello` 的调用。预期 output 中为带 action 的 local_shell_call，而不是内部桥接函数名；只有真实客户端执行并回传结果才算完整实机验收。用 HTTP 探测不会执行该命令。
+
+来源：Codex [消息结构与 shell action](https://github.com/openai/codex/blob/8b2a4a40a9fd10b7371ceaaf4d9b3d2cdcdef4df/codex-rs/protocol/src/models.rs)、[配置更新与固定请求档位](https://github.com/openai/codex/blob/8b2a4a40a9fd10b7371ceaaf4d9b3d2cdcdef4df/codex-rs/core/src/session/reasoning_effort.rs)、[shell 结果配对](https://github.com/openai/codex/blob/8b2a4a40a9fd10b7371ceaaf4d9b3d2cdcdef4df/codex-rs/core/src/tools/executed_tool_calls.rs)。

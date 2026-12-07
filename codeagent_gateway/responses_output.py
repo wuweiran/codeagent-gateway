@@ -2,6 +2,7 @@
 import json
 
 from .errors import GatewayError
+from .responses_history import PHASES, shell_action
 from .streaming import Output, uid
 
 
@@ -21,6 +22,7 @@ class ResponsesOutput(Output):
         self.unsigned_reasoning = False
         self.allowed_tools = request.context.get('selected_tools', {t['function']['name'] for t in request.body.get('tools', [])})
         self.search_tools = request.context.get('search_tools', set())
+        self.shell_tools = request.context.get('shell_tools', set())
 
     def response(self, output, status='completed'):
         usage = None
@@ -94,7 +96,7 @@ class ResponsesOutput(Output):
     def tool_events(self, call):
         # Names/IDs may arrive after arguments. Wait for a known function identity;
         # custom tools still need JSON decoding before their freeform input is exposed.
-        if call['name'] in self.request.custom_tools or call['name'] in self.search_tools:
+        if call['name'] in self.request.custom_tools or call['name'] in self.search_tools or call['name'] in self.shell_tools:
             return
         if not call['id'] or call['name'] not in self.allowed_tools:
             return
@@ -151,7 +153,7 @@ class ResponsesOutput(Output):
                     raise bad('Upstream sent content after finish_reason')
                 if delta.get('phase') is not None:
                     phase = delta['phase']
-                    if phase not in ('commentary', 'final_answer'):
+                    if phase not in PHASES:
                         raise bad('Invalid upstream message phase')
                     if phase != self.phase:
                         # A new phase starts a new output message, even if revisiting a phase.
@@ -245,6 +247,13 @@ class ResponsesOutput(Output):
                 if call['name'] in self.search_tools:
                     item = {'id': uid('tsc_'), 'type': 'tool_search_call', 'call_id': call['id'],
                             'execution': 'client', 'arguments': parsed, 'status': 'in_progress'}
+                if call['name'] in self.shell_tools:
+                    try:
+                        action = shell_action(parsed)
+                    except GatewayError as exc:
+                        raise bad(str(exc)) from None
+                    item = {'id': uid('lsh_'), 'type': 'local_shell_call', 'call_id': call['id'],
+                            'action': action, 'status': 'in_progress'}
                 completed_calls.append((item, call.get('output_index')))
             if self.finish == 'tool_calls' and not completed_calls:
                 raise bad('Upstream requested tools without a call')
@@ -265,7 +274,7 @@ class ResponsesOutput(Output):
                     yield self.event('response.reasoning_summary_text.done' if thinking else 'response.output_text.done', **fields, text=part['text'])
                 yield self.event('response.reasoning_summary_part.done' if thinking else 'response.content_part.done', **fields, part=dict(part))
                 item['status'] = 'incomplete' if self.finish in ('length', 'content_filter') else 'completed'
-            elif item['type'] == 'tool_search_call':
+            elif item['type'] in ('tool_search_call', 'local_shell_call'):
                 yield self.event('response.output_item.added', output_index=index, item=dict(item))
                 item['status'] = 'completed'
             else:

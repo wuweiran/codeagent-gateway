@@ -67,6 +67,8 @@ def parse_request(protocol, raw):
         require(type(limit) is int and limit > 0, 'Output token limit must be a positive integer')
         body['max_tokens'] = limit
     from .responses import content, options, reasoning_message, custom_description, tool_declarations, tool_identity
+    from .responses_history import prepare_history, PHASES, SHELL_NAME
+    prepare_history(raw)
     options(raw, body)
     from .responses_tools import prepare_search, select_tools, reference_name
     search_tools = prepare_search(raw)
@@ -117,7 +119,7 @@ def parse_request(protocol, raw):
             if kind == 'message':
                 require(not pending or item.get('role') == 'assistant', 'Missing tool results before the next message')
                 phase = item.get('phase')
-                require(phase in (None, 'commentary', 'final_answer'), 'Invalid message phase')
+                require(phase in PHASES, 'Invalid message phase')
                 require(phase is None or item.get('role') == 'assistant', 'Only assistant messages can have phase')
                 messages.append({'role': item.get('role'), 'content': content(item.get('content')),
                                  **({'phase': phase} if phase is not None else {})})
@@ -175,4 +177,4 @@ def parse_request(protocol, raw):
         else:
             merged.append(message)
     body['messages'] = merged
-    return Request(protocol, model, body, raw.get('stream', False), custom, {'tool_identities': tool_identities, 'selected_tools': selected_tools, 'search_tools': search_tools, 'response_options': {k: raw[k] for k in ('reasoning', 'text', 'instructions', 'metadata') if k in raw}})
+    return Request(protocol, model, body, raw.get('stream', False), custom, {'tool_identities': tool_identities, 'selected_tools': selected_tools, 'search_tools': search_tools, 'shell_tools': {SHELL_NAME} & {t['function']['name'] for t in tools}, 'response_options': {k: raw[k] for k in ('reasoning', 'text', 'instructions', 'metadata') if k in raw}})

@@ -269,3 +269,5 @@ supports_websockets = false
 支持 `tool_search` 的 `execution:client` 路径：搜索声明包装成普通函数，返回 `tool_search_call` 交客户端执行；下一轮将配对的 `tool_search_output.tools` 合入可调用目录。启用客户端搜索时不提前暴露 defer_loading 工具，保留 namespace 与顶层延迟工具的身份；没有搜索声明时延续完整工具定义直接可用的行为。搜索调用收齐并验证参数后才返回，不模拟服务端搜索。依据 LiteLLM 的 `client_tool_search.py` 和 Codex 的 `ToolSearchCall/ToolSearchOutput` 类型实现。
 
 上游 refusal 转成 refusal 内容块及 `response.refusal.delta/done`，历史回传转换为 assistant 文本；content_filter 转成 incomplete，原因 content_filter。被过滤或截断的工具调用不发送可执行完成事件。显式 phase 保留并区分消息边界；上游未提供时不推断。真实 thinking 签名支持同模型回放。Codex 默认工具撤销通知按顺序处理，后续声明可恢复。详见 [两轮改动实机验收](docs/responses-validation.md)。
+
+Responses 进一步支持 `partial_answer` 阶段、明文 `agent_message` 来源保留、按历史最后更新覆盖请求基线的 `configuration_update.reasoning.effort`，以及客户端执行的 `local_shell` 声明、调用生成和历史结果配对。agent 消息以标注身份的文本数据适配；不声明原生多 agent 角色。shell 参数校验完成后才交给客户端执行，网关不执行命令。模型目录不自动启用未经验证的 effort 档位。最小请求与限制见[实机验收补充](docs/responses-validation.md#补充phaseagent-消息配置更新与旧-shell)。
