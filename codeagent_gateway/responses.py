@@ -1,5 +1,6 @@
 """Stateless Responses request helpers; execution and conversation state stay in the client."""
 import logging
+import json
 
 from .errors import require
 from .messages import image_part
@@ -92,6 +93,64 @@ def reasoning_text(item):
     return ''.join(parts)
 
 
+# A versioned serialization carrier, not encryption or an OpenAI reasoning blob.
+# Like LiteLLM's thinking-block bridge, preserve only a real upstream signature.
+REASONING_PREFIX = 'codeagent_thinking_v1:'
+
+
+def encode_thinking(model, thinking):
+    return REASONING_PREFIX + json.dumps({'model': model, 'thinking': thinking},
+                                         ensure_ascii=False, separators=(',', ':'))
+
+
+def reasoning_message(item, model):
+    carrier = item.get('encrypted_content')
+    if not carrier:
+        value = reasoning_text(item)
+        return {'role': 'assistant', 'content': None, 'reasoning_content': value} if value else None
+    require(isinstance(carrier, str) and carrier.startswith(REASONING_PREFIX)
+            and len(carrier) <= 8 * 1024 * 1024,
+            'Only gateway-issued reasoning carriers can be replayed; OpenAI encrypted reasoning is unsupported')
+    try:
+        data = json.loads(carrier[len(REASONING_PREFIX):])
+    except ValueError:
+        require(False, 'Invalid reasoning carrier')
+    require(isinstance(data, dict) and data.get('model') == model, 'Reasoning carrier model mismatch')
+    thinking = data.get('thinking')
+    require(isinstance(thinking, dict) and set(thinking) == {'content', 'signature'}
+            and isinstance(thinking['content'], str) and isinstance(thinking['signature'], str)
+            and bool(thinking['signature']), 'Invalid signed reasoning carrier')
+    return {'role': 'assistant', 'content': None, 'thinking': thinking}
+
+
+def removed_tools(item):
+    """Recognize only Codex's standalone developer removal notice, not user prose."""
+    if item.get('type', 'message') != 'message' or item.get('role') != 'developer':
+        return set(), set()
+    value = item.get('content')
+    if isinstance(value, list):
+        if not all(isinstance(b, dict) and b.get('type') in ('input_text', 'text')
+                   and isinstance(b.get('text'), str) for b in value):
+            return set(), set()
+        value = ''.join(b['text'] for b in value)
+    if not isinstance(value, str):
+        return set(), set()
+    headers = {
+        'The following tools are no longer available. Do not call them:': 'tools',
+        'The following namespaces are no longer available. Do not call tools in them unless those tools are declared in a later update:': 'namespaces',
+    }
+    removed = {'tools': set(), 'namespaces': set()}
+    for section in value.strip().split('\n\n'):
+        lines = section.splitlines()
+        if not lines or lines[0] not in headers or len(lines) < 2:
+            return set(), set()
+        for line in lines[1:]:
+            if not line.startswith('- ') or not line[2:] or line[2:] != line[2:].strip():
+                return set(), set()
+            removed[headers[lines[0]]].add(line[2:])
+    return removed['tools'], removed['namespaces']
+
+
 def custom_description(tool):
     description = tool.get('description', '')
     require(isinstance(description, str), 'Tool description must be text')
@@ -125,7 +184,7 @@ def tool_declarations(raw):
     """Merge Responses Lite declarations by identity, latest definition wins.
 
     Codex declares changed namespace members incrementally. Other members remain
-    available; developer messages carrying removal notices stay in the history.
+    available; exact Codex developer removal notices revoke future calls only.
     """
     definitions, identities = {}, {}
 
@@ -172,4 +231,11 @@ def tool_declarations(raw):
             if isinstance(item, dict) and item.get('type') == 'additional_tools':
                 require(item.get('role') in ('developer', 'system'), 'additional_tools requires developer or system role')
                 add(item.get('tools'), update=True)
+            elif isinstance(item, dict):
+                removed, namespaces = removed_tools(item)
+                for alias in list(definitions):
+                    identity = identities[alias]
+                    full_name = '.'.join(identity[k] for k in ('namespace', 'name') if k in identity)
+                    if full_name in removed or identity.get('namespace') in namespaces:
+                        del definitions[alias]
     return list(definitions.values()), identities

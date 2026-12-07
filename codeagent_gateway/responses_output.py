@@ -16,6 +16,9 @@ class ResponsesOutput(Output):
         self.items = []
         self.slots = {}
         self.raw_usage = {}
+        self.phase = None
+        self.signature = ''
+        self.unsigned_reasoning = False
         self.allowed_tools = request.context.get('selected_tools', {t['function']['name'] for t in request.body.get('tools', [])})
         self.search_tools = request.context.get('search_tools', set())
 
@@ -43,11 +46,14 @@ class ResponsesOutput(Output):
         if not text:
             return
         thinking = kind == 'reasoning'
-        if kind not in self.slots:
+        slot = kind if thinking else ('text', self.phase)
+        if slot not in self.slots:
             index = len(self.items)
-            self.slots[kind] = index
+            self.slots[slot] = index
             item = ({'id': uid('rs_'), 'type': 'reasoning', 'summary': []} if thinking else
                     {'id': uid('msg_'), 'type': 'message', 'role': 'assistant', 'content': []})
+            if not thinking and self.phase is not None:
+                item['phase'] = self.phase
             item['status'] = 'in_progress'
             self.items.append(item)
             yield self.event('response.output_item.added', output_index=index, item=dict(item))
@@ -55,7 +61,7 @@ class ResponsesOutput(Output):
             item['summary' if thinking else 'content'] = [part]
             fields = {'item_id': item['id'], 'output_index': index, 'summary_index' if thinking else 'content_index': 0}
             yield self.event('response.reasoning_summary_part.added' if thinking else 'response.content_part.added', **fields, part=dict(part))
-        index = self.slots[kind]
+        index = self.slots[slot]
         item = self.items[index]
         item['summary' if thinking else 'content'][0]['text'] += text
         fields = {'item_id': item['id'], 'output_index': index, 'summary_index' if thinking else 'content_index': 0}
@@ -66,17 +72,20 @@ class ResponsesOutput(Output):
             raise bad('Upstream refusal must be a string')
         if not text:
             return
-        if 'refusal' not in self.slots:
-            self.slots['refusal'] = len(self.items)
+        slot = ('refusal', self.phase)
+        if slot not in self.slots:
+            self.slots[slot] = len(self.items)
             item = {'id': uid('msg_'), 'type': 'message', 'role': 'assistant',
                     'status': 'in_progress', 'content': []}
+            if self.phase is not None:
+                item['phase'] = self.phase
             self.items.append(item)
-            index = self.slots['refusal']
+            index = self.slots[slot]
             yield self.event('response.output_item.added', output_index=index, item=dict(item))
             item['content'] = [{'type': 'refusal', 'refusal': ''}]
             yield self.event('response.content_part.added', item_id=item['id'], output_index=index,
                              content_index=0, part=dict(item['content'][0]))
-        index = self.slots['refusal']
+        index = self.slots[slot]
         item = self.items[index]
         item['content'][0]['refusal'] += text
         yield self.event('response.refusal.delta', item_id=item['id'], output_index=index,
@@ -140,13 +149,32 @@ class ResponsesOutput(Output):
                 delta = delta or {}
                 if self.finish and any(delta.get(k) for k in ('content', 'thinking', 'reasoning_content', 'reasoning', 'tool_calls', 'refusal')):
                     raise bad('Upstream sent content after finish_reason')
+                if delta.get('phase') is not None:
+                    phase = delta['phase']
+                    if phase not in ('commentary', 'final_answer'):
+                        raise bad('Invalid upstream message phase')
+                    if phase != self.phase:
+                        # A new phase starts a new output message, even if revisiting a phase.
+                        self.slots.pop(('text', phase), None)
+                        self.slots.pop(('refusal', phase), None)
+                        self.phase = phase
                 if delta.get('refusal') is not None:
                     yield from self.refusal_events(delta['refusal'])
                     size += len(delta['refusal'])
                 thinking = delta.get('thinking')
+                if isinstance(thinking, dict) and thinking.get('signature') is not None:
+                    signature = thinking['signature']
+                    if not isinstance(signature, str):
+                        raise bad('Upstream thinking signature must be a string')
+                    self.signature += signature
+                    size += len(signature)
                 reason = thinking.get('content') if isinstance(thinking, dict) else None
                 if reason is None:
                     reason = delta.get('reasoning_content', delta.get('reasoning'))
+                    if reason:
+                        self.unsigned_reasoning = True
+                if self.signature and self.unsigned_reasoning:
+                    raise bad('Cannot associate a signature with mixed reasoning sources')
                 for kind, text in (('reasoning', reason), ('text', delta.get('content'))):
                     if text is not None:
                         if not isinstance(text, str):
@@ -182,6 +210,13 @@ class ResponsesOutput(Output):
             raise bad('Missing or unsupported upstream finish reason')
         if self.finish in ('length', 'content_filter') and any('output_index' in c for c in self.calls.values()):
             raise bad('Upstream truncated a streamed tool call; no tool completion was emitted')
+        if self.signature and 'reasoning' not in self.slots:
+            raise bad('Upstream signature has no reasoning content')
+        if self.signature and self.finish not in ('length', 'content_filter'):
+            from .responses import encode_thinking
+            item = self.items[self.slots['reasoning']]
+            item['encrypted_content'] = encode_thinking(self.request.model, {
+                'content': item['summary'][0]['text'], 'signature': self.signature})
         allowed = self.allowed_tools
         completed_calls = []
         ids = set()

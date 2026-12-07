@@ -127,12 +127,12 @@ Responses 已补齐第一批 Codex 适配，仍需 Codex 实机验收：
 
 - `reasoning.effort` 映射为 `reasoning_effort` 与 `enable_thinking`；不再强制关闭显式请求的思考。强度等级的实际效果依赖内部模型。未指定时仍默认关闭思考。
 - 接受 Codex 的 `reasoning.context`（`auto` / `current_turn` / `all_turns`）。参考 LiteLLM 的 Chat Completions 转换，仅向上游发送可映射参数；context 不透传、不触发历史裁剪，保留客户端提供的明文推理历史，不承诺原生推理上下文控制。未知 reasoning 字段会在错误中列出字段名。
-- 上游 `thinking.content` / `reasoning_content` / `reasoning` 文本转换为 reasoning item 和 `response.reasoning_summary_*` 流式事件。这里承载上游已经返回的思考文本，不额外调用模型生成摘要，也不承诺 concise/detailed 长度控制。支持明文 reasoning 历史回传，与同轮正文、函数调用合并；不伪造 `encrypted_content`，不支持加密推理或跨协议签名回放。
+- 上游 `thinking.content` / `reasoning_content` / `reasoning` 文本转换为 reasoning item 和 `response.reasoning_summary_*` 流式事件。这里承载上游已经返回的思考文本，不额外调用模型生成摘要，也不承诺 concise/detailed 长度控制。支持明文 reasoning 历史回传，与同轮正文、函数调用合并；真实上游 thinking 签名通过版本化 JSON 载体放入 `encrypted_content` 回传（不是加密），恢复原始 thinking 对象；不支持 OpenAI 原生加密推理。
 - 支持 `text.format` 的 text、json_object、json_schema，转换为 Chat Completions `response_format`；是否严格遵守 schema 依赖上游模型。`text.verbosity` 接受为提示，不保证执行。
 - 支持输入图片的 HTTP(S) URL、base64 data URI，以及工具结果中的图片；网关不下载图片，工具结果图片放入后续 user 消息。file_id、文件和视频输入暂不支持。
 - 普通函数和 custom tools 可多轮回传；校验调用 ID 配对，合并同轮多个调用。custom tools 通过 `{ "input": "..." }` 函数参数转换；提供的 lark/regex grammar 会写入工具说明供模型遵循，不声称上游执行 grammar 约束。普通函数工具实时发送参数分片，支持并行调用；ID/名称尚未确定时暂存分片，确定后继续发送。custom 工具仍收齐 JSON 包装并解码后返回原始文本。所有工具仅在上游正常结束且全部参数验证通过后发送完成事件。
 - 请求上游流式 usage；保留 cached_tokens、reasoning_tokens 明细。Responses 的 input_tokens 保留包含缓存的总输入量（与 Messages 的计数规则不同）；没有 usage 时返回 null，不伪造零消耗。
-- 支持 Codex Responses Lite 的 `input.additional_tools` 与 namespace 内的 function/custom 工具：按工具身份合并增量声明，后定义覆盖前定义；转换为上游工具列表。命名空间工具使用稳定、长度受限的内部名称，响应及历史回放恢复原始 namespace/name，支持指定工具选择。开发者消息中的工具撤销通知原样保留，由模型遵循，不解析自然语言来删工具；客户端执行的工具搜索见下文；服务端托管工具仍未支持。
+- 支持 Codex Responses Lite 的 `input.additional_tools` 与 namespace 内的 function/custom 工具：按工具身份合并增量声明，后定义覆盖前定义；转换为上游工具列表。命名空间工具使用稳定、长度受限的内部名称，响应及历史回放恢复原始 namespace/name，支持指定工具选择。完整匹配 Codex 默认开发者撤销通知时，按历史顺序撤销工具；其他自然语言原样保留；客户端执行的工具搜索见下文；服务端托管工具仍未支持。
 - 要求上游 finish_reason 和 SSE `[DONE]` 正常收尾；断流、无效工具参数不发送成功完成事件。纯文本输出长度截断返回 incomplete；已发送函数参数分片后发生截断则明确报错，不发送工具完成或 response.completed。客户端必须等待工具完成事件，不能仅凭 delta 执行工具。
 - 无状态；发送完整历史，使用 `store:false`。不支持 previous_response_id、后台任务、压缩端点、WebSocket、服务端内置工具、Computer Use。自动历史截断明确拒绝，压缩交给客户端 harness。
 
@@ -194,7 +194,7 @@ W3 登录沿用 Provider 的授权、轮询、用户验证和刷新端点；原 
 
 终端支持时自动使用少量状态颜色，无额外依赖；重定向输出或设置 `NO_COLOR` 时使用纯文本。不支持 ANSI 的 Windows 终端也自动回退为纯文本。
 
-Auto 模型：网关保留模型目录中的内部路由元数据，并按实机截图解析 `isAutoRoute` / `autoRouteTo` 和顶层或 `customConfig` 内的 `route_models` 字典条目（两层均支持 JSON 字符串）。排除 classifier，按 large → medium → small 优先选目标，否则使用第一个有效候选。不根据模型名称猜测路由，不要求用户填写别名；调试日志会记录入口模型到实际目标的转换。缺少目标、不可识别路由或自指路由明确报错。已按原版 Provider 截图补齐 `modelParam` 默认参数合并（支持对象及 JSON 字符串）：入口模型 → 实际目标模型 → 客户端请求，后者优先。默认参数仅保留在内部，不要求用户配置，也不允许其注入消息、工具或流式设置。显式思考设置会清理冲突的模型默认值；`reasoning_effort` 作为独立参数保留。各模型的 customConfig.enable_thinking 覆盖该模型 modelParam 开关，customConfig.reasoning_effort 仅补该模型缺省值；再按入口 → 目标 → 客户端合并。网关有意保留客户端显式设置优先，不照搬官方客户端强制覆盖用户开关。Chat Completions 未指定思考设置时保留模型默认值，不沿用旧 Umeko 界面的“省略即关闭”约定；Messages 默认关闭、Responses 暂不支持思考的协议行为保持不变。
+Auto 模型：网关保留模型目录中的内部路由元数据，并按实机截图解析 `isAutoRoute` / `autoRouteTo` 和顶层或 `customConfig` 内的 `route_models` 字典条目（两层均支持 JSON 字符串）。排除 classifier，按 large → medium → small 优先选目标，否则使用第一个有效候选。不根据模型名称猜测路由，不要求用户填写别名；调试日志会记录入口模型到实际目标的转换。缺少目标、不可识别路由或自指路由明确报错。已按原版 Provider 截图补齐 `modelParam` 默认参数合并（支持对象及 JSON 字符串）：入口模型 → 实际目标模型 → 客户端请求，后者优先。默认参数仅保留在内部，不要求用户配置，也不允许其注入消息、工具或流式设置。显式思考设置会清理冲突的模型默认值；`reasoning_effort` 作为独立参数保留。各模型的 customConfig.enable_thinking 覆盖该模型 modelParam 开关，customConfig.reasoning_effort 仅补该模型缺省值；再按入口 → 目标 → 客户端合并。网关有意保留客户端显式设置优先，不照搬官方客户端强制覆盖用户开关。Chat Completions 未指定思考设置时保留模型默认值，不沿用旧 Umeko 界面的“省略即关闭”约定；Messages 默认关闭；Responses 通过 reasoning.effort 控制思考。
 
 ### Claude 请求兼容复查（2026-12-03）
 
@@ -268,4 +268,4 @@ supports_websockets = false
 
 支持 `tool_search` 的 `execution:client` 路径：搜索声明包装成普通函数，返回 `tool_search_call` 交客户端执行；下一轮将配对的 `tool_search_output.tools` 合入可调用目录。启用客户端搜索时不提前暴露 defer_loading 工具，保留 namespace 与顶层延迟工具的身份；没有搜索声明时延续完整工具定义直接可用的行为。搜索调用收齐并验证参数后才返回，不模拟服务端搜索。依据 LiteLLM 的 `client_tool_search.py` 和 Codex 的 `ToolSearchCall/ToolSearchOutput` 类型实现。
 
-上游 refusal 转成 refusal 内容块及 `response.refusal.delta/done`，历史回传转换为 assistant 文本；content_filter 转成 incomplete，原因 content_filter。被过滤或截断的工具调用不发送可执行完成事件。消息 phase 和跨协议推理签名的无损语义仍未补齐；自然语言工具撤销通知仍保留给模型，没有作为程序化授权规则解析。
+上游 refusal 转成 refusal 内容块及 `response.refusal.delta/done`，历史回传转换为 assistant 文本；content_filter 转成 incomplete，原因 content_filter。被过滤或截断的工具调用不发送可执行完成事件。显式 phase 保留并区分消息边界；上游未提供时不推断。真实 thinking 签名支持同模型回放。Codex 默认工具撤销通知按顺序处理，后续声明可恢复。详见 [两轮改动实机验收](docs/responses-validation.md)。

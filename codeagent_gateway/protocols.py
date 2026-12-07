@@ -66,7 +66,7 @@ def parse_request(protocol, raw):
     if limit is not None:
         require(type(limit) is int and limit > 0, 'Output token limit must be a positive integer')
         body['max_tokens'] = limit
-    from .responses import content, options, reasoning_text, custom_description, tool_declarations, tool_identity
+    from .responses import content, options, reasoning_message, custom_description, tool_declarations, tool_identity
     options(raw, body)
     from .responses_tools import prepare_search, select_tools, reference_name
     search_tools = prepare_search(raw)
@@ -105,8 +105,8 @@ def parse_request(protocol, raw):
         pending, seen, images_pending = set(), set(), []
         for item in items:
             require(isinstance(item, dict), 'Responses input items must be objects')
-            require(not item.get('encrypted_content'), 'Encrypted input items are unsupported')
             kind = item.get('type', 'message')
+            require(kind == 'reasoning' or not item.get('encrypted_content'), 'Encrypted input items are unsupported')
             if kind == 'additional_tools':
                 # Already collected into the upstream tool catalog; not a chat message.
                 continue
@@ -116,11 +116,15 @@ def parse_request(protocol, raw):
                 images_pending = []
             if kind == 'message':
                 require(not pending or item.get('role') == 'assistant', 'Missing tool results before the next message')
-                messages.append({'role': item.get('role'), 'content': content(item.get('content'))})
+                phase = item.get('phase')
+                require(phase in (None, 'commentary', 'final_answer'), 'Invalid message phase')
+                require(phase is None or item.get('role') == 'assistant', 'Only assistant messages can have phase')
+                messages.append({'role': item.get('role'), 'content': content(item.get('content')),
+                                 **({'phase': phase} if phase is not None else {})})
             elif kind == 'reasoning':
-                value = reasoning_text(item)
-                if value:
-                    messages.append({'role': 'assistant', 'content': None, 'reasoning_content': value})
+                message = reasoning_message(item, model)
+                if message:
+                    messages.append(message)
             elif kind in ('function_call', 'custom_tool_call'):
                 require(isinstance(item.get('call_id'), str) and item['call_id'] and item['call_id'] not in seen, 'Missing or duplicate call_id')
                 require(isinstance(item.get('name'), str) and item['name'], 'Tool call requires name')
@@ -152,8 +156,14 @@ def parse_request(protocol, raw):
     # Responses splits one assistant turn into reasoning, message and tool items.
     merged = []
     for message in messages:
-        if merged and message['role'] == 'assistant' and merged[-1]['role'] == 'assistant':
+        if (merged and message['role'] == 'assistant' and merged[-1]['role'] == 'assistant'
+                and not ('phase' in message and 'phase' in merged[-1] and message['phase'] != merged[-1]['phase'])
+                and not (message.get('thinking') and (merged[-1].get('thinking') or merged[-1].get('reasoning_content')))
+                and not (message.get('reasoning_content') and merged[-1].get('thinking'))):
             prior = merged[-1]
+            for key in ('phase', 'thinking'):
+                if key in message:
+                    prior[key] = message[key]
             if message.get('content'):
                 require(not isinstance(prior.get('content'), list) and not isinstance(message['content'], list),
                         'Adjacent multimodal assistant messages are unsupported')

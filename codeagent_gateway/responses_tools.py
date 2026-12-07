@@ -13,7 +13,6 @@ def prepare_search(raw):
             return value.get('type') == 'tool_search' or any(has_search(v) for k, v in value.items() if k in ('tools', 'input'))
         return isinstance(value, list) and any(has_search(v) for v in value)
     deferred_mode = has_search(raw)
-    loaded = []
     deferred_names = set()
 
     def declarations(batch, from_search=False, nested=False):
@@ -52,7 +51,9 @@ def prepare_search(raw):
     raw['tools'] = declarations(raw.get('tools', []))
     items = raw.get('input')
     if isinstance(items, list):
+        expanded = []
         for item in items:
+            expanded.append(item)
             if not isinstance(item, dict):
                 continue
             kind = item.get('type')
@@ -69,10 +70,9 @@ def prepare_search(raw):
                 else:
                     require(item.get('status') == 'completed', 'Tool search output must be completed')
                     found = declarations(item.get('tools'), from_search=True)
-                    loaded.extend(found)
+                    expanded.append({'type': 'additional_tools', 'role': 'developer', 'tools': found})
                     item.update(type='function_call_output', output=json.dumps({'loaded_tools': found}, ensure_ascii=False))
-        if loaded:
-            items.append({'type': 'additional_tools', 'role': 'developer', 'tools': loaded})
+        raw['input'] = expanded
     return set(searches)
 
 
