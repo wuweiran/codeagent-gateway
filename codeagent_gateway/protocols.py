@@ -68,6 +68,8 @@ def parse_request(protocol, raw):
         body['max_tokens'] = limit
     from .responses import content, options, reasoning_text, custom_description, tool_declarations, tool_identity
     options(raw, body)
+    from .responses_tools import prepare_search, select_tools, reference_name
+    search_tools = prepare_search(raw)
     custom = set()
     tools = []
     declarations, tool_identities = tool_declarations(raw)
@@ -91,15 +93,7 @@ def parse_request(protocol, raw):
         tools.append({'type': 'function', 'function': fn})
     if tools:
         body['tools'] = tools
-    if 'tool_choice' in raw:
-        choice = raw['tool_choice']
-        if isinstance(choice, dict):
-            require(choice.get('type') in ('function', 'custom'), 'Unsupported tool_choice')
-            require(isinstance(choice.get('name'), str) and choice['name'], 'tool_choice requires name')
-            choice = {'type': 'function', 'function': {'name': tool_identity(choice['name'], choice.get('namespace'))}}
-        else:
-            require(choice in ('auto', 'none', 'required'), 'Invalid tool_choice')
-        body['tool_choice'] = choice
+    selected_tools = select_tools(raw, body, tool_identities, custom, search_tools)
     messages = body['messages']
     if protocol == 'responses':
         if raw.get('instructions'):
@@ -135,7 +129,7 @@ def parse_request(protocol, raw):
                 seen.add(item['call_id'])
                 value = item.get('arguments', '') if kind == 'function_call' else json.dumps({'input': item['input']})
                 messages.append({'role': 'assistant', 'content': None, 'tool_calls': [
-                    {'id': item['call_id'], 'type': 'function', 'function': {'name': tool_identity(item['name'], item.get('namespace')), 'arguments': arguments(value)}}]})
+                    {'id': item['call_id'], 'type': 'function', 'function': {'name': reference_name(item, tool_identities), 'arguments': arguments(value)}}]})
             elif kind in ('function_call_output', 'custom_tool_call_output'):
                 require(isinstance(item.get('call_id'), str) and item['call_id'] in pending, 'Tool output requires a matching call_id in history')
                 pending.remove(item['call_id'])
@@ -171,4 +165,4 @@ def parse_request(protocol, raw):
         else:
             merged.append(message)
     body['messages'] = merged
-    return Request(protocol, model, body, raw.get('stream', False), custom, {'tool_identities': tool_identities, 'response_options': {k: raw[k] for k in ('reasoning', 'text', 'instructions', 'metadata') if k in raw}})
+    return Request(protocol, model, body, raw.get('stream', False), custom, {'tool_identities': tool_identities, 'selected_tools': selected_tools, 'search_tools': search_tools, 'response_options': {k: raw[k] for k in ('reasoning', 'text', 'instructions', 'metadata') if k in raw}})

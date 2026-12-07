@@ -132,7 +132,7 @@ Responses 已补齐第一批 Codex 适配，仍需 Codex 实机验收：
 - 支持输入图片的 HTTP(S) URL、base64 data URI，以及工具结果中的图片；网关不下载图片，工具结果图片放入后续 user 消息。file_id、文件和视频输入暂不支持。
 - 普通函数和 custom tools 可多轮回传；校验调用 ID 配对，合并同轮多个调用。custom tools 通过 `{ "input": "..." }` 函数参数转换；提供的 lark/regex grammar 会写入工具说明供模型遵循，不声称上游执行 grammar 约束。普通函数工具实时发送参数分片，支持并行调用；ID/名称尚未确定时暂存分片，确定后继续发送。custom 工具仍收齐 JSON 包装并解码后返回原始文本。所有工具仅在上游正常结束且全部参数验证通过后发送完成事件。
 - 请求上游流式 usage；保留 cached_tokens、reasoning_tokens 明细。Responses 的 input_tokens 保留包含缓存的总输入量（与 Messages 的计数规则不同）；没有 usage 时返回 null，不伪造零消耗。
-- 支持 Codex Responses Lite 的 `input.additional_tools` 与 namespace 内的 function/custom 工具：按工具身份合并增量声明，后定义覆盖前定义；转换为上游工具列表。命名空间工具使用稳定、长度受限的内部名称，响应及历史回放恢复原始 namespace/name，支持指定工具选择。开发者消息中的工具撤销通知原样保留，由模型遵循，不解析自然语言来删工具；动态工具搜索及托管工具仍未支持。
+- 支持 Codex Responses Lite 的 `input.additional_tools` 与 namespace 内的 function/custom 工具：按工具身份合并增量声明，后定义覆盖前定义；转换为上游工具列表。命名空间工具使用稳定、长度受限的内部名称，响应及历史回放恢复原始 namespace/name，支持指定工具选择。开发者消息中的工具撤销通知原样保留，由模型遵循，不解析自然语言来删工具；客户端执行的工具搜索见下文；服务端托管工具仍未支持。
 - 要求上游 finish_reason 和 SSE `[DONE]` 正常收尾；断流、无效工具参数不发送成功完成事件。纯文本输出长度截断返回 incomplete；已发送函数参数分片后发生截断则明确报错，不发送工具完成或 response.completed。客户端必须等待工具完成事件，不能仅凭 delta 执行工具。
 - 无状态；发送完整历史，使用 `store:false`。不支持 previous_response_id、后台任务、压缩端点、WebSocket、服务端内置工具、Computer Use。自动历史截断明确拒绝，压缩交给客户端 harness。
 
@@ -261,3 +261,11 @@ supports_websockets = false
 合并到已有表，不能重复定义。顶层 `model`、`model_provider = "codeagent"`、`web_search = "disabled"` 保留在所有表之前。重启桌面客户端，在模型选择器中选择真实模型 ID。若未拉取目录，检查 `features.api_key_model_discovery` 是否被关闭，或是否仍有生效的本地 `model_catalog_json` 覆盖配置。
 
 基础指令来自固定版本的 Codex `gpt-6.2-sol`，仅将开头 GPT-6 身份改成通用 AI coding agent；来源与 Apache-2.0 许可见 `codeagent_gateway/assets/CODEX_NOTICE` 和 `CODEX_LICENSE`。同时输出兼容 `base_instructions` 和新 `model_messages.instructions_template`。不复制 GPT 的能力参数：不提供未经验证的推理档位，输入声明为文本，不启用原生搜索或 Responses Lite；工具输出截断预算采用官方最小示例的 10000 tokens。仅当上游明确提供 context_window 时发布上下文窗口，否则由客户端默认处理，不能将客户端默认值理解为模型真实上限。
+
+### Responses 工具搜索与拒绝输出
+
+支持 `tool_choice.allowed_tools` 的 auto/required 模式：筛选本轮上游工具列表，并校验上游不能调用列表外的工具；指定工具和 none 也检查实际返回调用。支持 function/custom 名称及 namespace 选择。
+
+支持 `tool_search` 的 `execution:client` 路径：搜索声明包装成普通函数，返回 `tool_search_call` 交客户端执行；下一轮将配对的 `tool_search_output.tools` 合入可调用目录。启用客户端搜索时不提前暴露 defer_loading 工具，保留 namespace 与顶层延迟工具的身份；没有搜索声明时延续完整工具定义直接可用的行为。搜索调用收齐并验证参数后才返回，不模拟服务端搜索。依据 LiteLLM 的 `client_tool_search.py` 和 Codex 的 `ToolSearchCall/ToolSearchOutput` 类型实现。
+
+上游 refusal 转成 refusal 内容块及 `response.refusal.delta/done`，历史回传转换为 assistant 文本；content_filter 转成 incomplete，原因 content_filter。被过滤或截断的工具调用不发送可执行完成事件。消息 phase 和跨协议推理签名的无损语义仍未补齐；自然语言工具撤销通知仍保留给模型，没有作为程序化授权规则解析。

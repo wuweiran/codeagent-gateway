@@ -16,7 +16,8 @@ class ResponsesOutput(Output):
         self.items = []
         self.slots = {}
         self.raw_usage = {}
-        self.allowed_tools = {t['function']['name'] for t in request.body.get('tools', [])}
+        self.allowed_tools = request.context.get('selected_tools', {t['function']['name'] for t in request.body.get('tools', [])})
+        self.search_tools = request.context.get('search_tools', set())
 
     def response(self, output, status='completed'):
         usage = None
@@ -31,7 +32,7 @@ class ResponsesOutput(Output):
                     usage[dst] = {field: details[field]}
         return {'id': self.id, 'object': 'response', 'created_at': self.created,
                 'model': self.request.model, 'status': status, 'output': output,
-                'error': None, 'incomplete_details': {'reason': 'max_output_tokens'} if status == 'incomplete' else None,
+                'error': None, 'incomplete_details': {'reason': 'content_filter' if self.finish == 'content_filter' else 'max_output_tokens'} if status == 'incomplete' else None,
                 'parallel_tool_calls': self.request.body.get('parallel_tool_calls', True),
                 'usage': usage if status != 'in_progress' else None, 'store': False,
                 **self.request.context.get('response_options', {})}
@@ -60,10 +61,31 @@ class ResponsesOutput(Output):
         fields = {'item_id': item['id'], 'output_index': index, 'summary_index' if thinking else 'content_index': 0}
         yield self.event('response.reasoning_summary_text.delta' if thinking else 'response.output_text.delta', **fields, delta=text)
 
+    def refusal_events(self, text):
+        if not isinstance(text, str):
+            raise bad('Upstream refusal must be a string')
+        if not text:
+            return
+        if 'refusal' not in self.slots:
+            self.slots['refusal'] = len(self.items)
+            item = {'id': uid('msg_'), 'type': 'message', 'role': 'assistant',
+                    'status': 'in_progress', 'content': []}
+            self.items.append(item)
+            index = self.slots['refusal']
+            yield self.event('response.output_item.added', output_index=index, item=dict(item))
+            item['content'] = [{'type': 'refusal', 'refusal': ''}]
+            yield self.event('response.content_part.added', item_id=item['id'], output_index=index,
+                             content_index=0, part=dict(item['content'][0]))
+        index = self.slots['refusal']
+        item = self.items[index]
+        item['content'][0]['refusal'] += text
+        yield self.event('response.refusal.delta', item_id=item['id'], output_index=index,
+                         content_index=0, delta=text)
+
     def tool_events(self, call):
         # Names/IDs may arrive after arguments. Wait for a known function identity;
         # custom tools still need JSON decoding before their freeform input is exposed.
-        if call['name'] in self.request.custom_tools:
+        if call['name'] in self.request.custom_tools or call['name'] in self.search_tools:
             return
         if not call['id'] or call['name'] not in self.allowed_tools:
             return
@@ -116,10 +138,11 @@ class ResponsesOutput(Output):
                     raise bad('Multiple upstream choices are unsupported')
                 delta = choice.get('message') if 'message' in choice else choice.get('delta')
                 delta = delta or {}
-                if self.finish and any(delta.get(k) for k in ('content', 'thinking', 'reasoning_content', 'reasoning', 'tool_calls')):
+                if self.finish and any(delta.get(k) for k in ('content', 'thinking', 'reasoning_content', 'reasoning', 'tool_calls', 'refusal')):
                     raise bad('Upstream sent content after finish_reason')
-                if delta.get('refusal'):
-                    raise bad('Upstream returned an unsupported refusal payload')
+                if delta.get('refusal') is not None:
+                    yield from self.refusal_events(delta['refusal'])
+                    size += len(delta['refusal'])
                 thinking = delta.get('thinking')
                 reason = thinking.get('content') if isinstance(thinking, dict) else None
                 if reason is None:
@@ -155,14 +178,14 @@ class ResponsesOutput(Output):
                     self.finish = choice['finish_reason']
             if size > 8 * 1024 * 1024:
                 raise bad('Upstream output limit exceeded')
-        if self.finish not in ('stop', 'tool_calls', 'length'):
+        if self.finish not in ('stop', 'tool_calls', 'length', 'content_filter'):
             raise bad('Missing or unsupported upstream finish reason')
-        if self.finish == 'length' and any('output_index' in c for c in self.calls.values()):
+        if self.finish in ('length', 'content_filter') and any('output_index' in c for c in self.calls.values()):
             raise bad('Upstream truncated a streamed tool call; no tool completion was emitted')
         allowed = self.allowed_tools
         completed_calls = []
         ids = set()
-        if self.finish != 'length':
+        if self.finish not in ('length', 'content_filter'):
             for call in self.calls.values():
                 if not isinstance(call['id'], str) or not call['id'] or call['id'] in ids or call['name'] not in allowed:
                     raise bad('Unknown tool, duplicate or missing call ID')
@@ -184,6 +207,9 @@ class ResponsesOutput(Output):
                     item = {'id': uid('ct_' if custom else 'fc_'),
                             'type': 'custom_tool_call' if custom else 'function_call', 'call_id': call['id'],
                             **self.tool_identities.get(call['name'], {'name': call['name']}), field: parsed['input'] if custom else call['arguments'], 'status': 'in_progress'}
+                if call['name'] in self.search_tools:
+                    item = {'id': uid('tsc_'), 'type': 'tool_search_call', 'call_id': call['id'],
+                            'execution': 'client', 'arguments': parsed, 'status': 'in_progress'}
                 completed_calls.append((item, call.get('output_index')))
             if self.finish == 'tool_calls' and not completed_calls:
                 raise bad('Upstream requested tools without a call')
@@ -198,9 +224,15 @@ class ResponsesOutput(Output):
                 thinking = item['type'] == 'reasoning'
                 part = item['summary' if thinking else 'content'][0]
                 fields = {'item_id': item['id'], 'output_index': index, 'summary_index' if thinking else 'content_index': 0}
-                yield self.event('response.reasoning_summary_text.done' if thinking else 'response.output_text.done', **fields, text=part['text'])
+                if part['type'] == 'refusal':
+                    yield self.event('response.refusal.done', **fields, refusal=part['refusal'])
+                else:
+                    yield self.event('response.reasoning_summary_text.done' if thinking else 'response.output_text.done', **fields, text=part['text'])
                 yield self.event('response.reasoning_summary_part.done' if thinking else 'response.content_part.done', **fields, part=dict(part))
-                item['status'] = 'incomplete' if self.finish == 'length' else 'completed'
+                item['status'] = 'incomplete' if self.finish in ('length', 'content_filter') else 'completed'
+            elif item['type'] == 'tool_search_call':
+                yield self.event('response.output_item.added', output_index=index, item=dict(item))
+                item['status'] = 'completed'
             else:
                 custom = item['type'] == 'custom_tool_call'
                 field = 'input' if custom else 'arguments'
@@ -214,6 +246,6 @@ class ResponsesOutput(Output):
                 item['status'] = 'completed'
                 yield self.event(event + '.done', **fields, **{field: item[field]})
             yield self.event('response.output_item.done', output_index=index, item=item)
-        status = 'incomplete' if self.finish == 'length' else 'completed'
+        status = 'incomplete' if self.finish in ('length', 'content_filter') else 'completed'
         self.result = self.response(self.items, status)
         yield self.event('response.' + status, response=self.result)

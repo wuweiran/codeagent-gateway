@@ -18,6 +18,9 @@ def content(value):
         if kind in ('input_text', 'output_text', 'text'):
             require(isinstance(block.get('text'), str), 'Text block requires text')
             parts.append({'type': 'text', 'text': block['text']})
+        elif kind == 'refusal':
+            require(isinstance(block.get('refusal'), str), 'Refusal block requires text')
+            parts.append({'type': 'text', 'text': block['refusal']})
         elif kind == 'input_image':
             url = block.get('image_url')
             require(not block.get('file_id') and isinstance(url, str), 'Images require image_url; file IDs are unavailable')
@@ -148,6 +151,8 @@ def tool_declarations(raw):
                 name = member.get('name')
                 alias = tool_identity(name, namespace)
                 identity = {'name': name, **({'namespace': namespace} if namespace else {})}
+                if namespace is None and member.get('_loaded_deferred'):
+                    identity['namespace'] = name
                 require(alias not in seen, 'Duplicate tool name')
                 seen.add(alias)
                 require(alias not in identities or identities[alias] == identity, 'Tool name collision')
