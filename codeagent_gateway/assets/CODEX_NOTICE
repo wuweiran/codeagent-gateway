@@ -1,0 +1,7 @@
+OpenAI Codex
+Copyright 2025 OpenAI
+
+Instructions derived from gpt-6.2-sol model_messages.instructions_template:
+https://github.com/openai/codex/blob/8b2a4a40a9fd10b7371ceaaf4d9b3d2cdcdef4df/codex-rs/models-manager/models.json
+Licensed under Apache-2.0; see CODEX_LICENSE.
+Modification: replaced the GPT-6 identity in the opening sentence with a generic AI coding agent identity. All other instruction text is unchanged.

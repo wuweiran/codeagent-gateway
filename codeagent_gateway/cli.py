@@ -102,6 +102,7 @@ def main(argv=None):
                 for label, route in (('Chat Completions', 'chat/completions'), ('Responses', 'responses'),
                                      ('Messages', 'messages'), ('Token count (估算)', 'messages/count_tokens'), ('Models', 'models')):
                     print(f'  {label:<21}{base}/v1/{route}')
+                print(f'  {"Codex 模型目录":<21}{base}/codex/models')
                 print('\nAPI key：填写 local 即可，也接受其他任意值。')
                 print('按 Ctrl+C 停止。排障时使用 start --debug。\n', flush=True)
                 server.serve_forever()

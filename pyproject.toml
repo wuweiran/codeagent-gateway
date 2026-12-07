@@ -14,3 +14,6 @@ codeagent-gateway = "codeagent_gateway.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["codeagent_gateway*"]
+
+[tool.setuptools.package-data]
+codeagent_gateway = ["assets/*.md", "assets/CODEX_LICENSE", "assets/CODEX_NOTICE"]

@@ -66,10 +66,14 @@ def make_server(backend, key=None, port=8787, max_concurrent=3):
 
         def do_GET(self):
             path = urlsplit(self.path).path
-            self.stage('received GET %s', path if path in ('/health', '/v1/models') else '<unsupported route>')
+            self.stage('received GET %s', path if path in ('/health', '/v1/models', '/codex/models') else '<unsupported route>')
             try:
                 if path == '/health':
                     return self.respond(200, {'status': 'ok'})
+                if path == '/codex/models':
+                    from .codex_catalog import catalog
+                    self.stage('fetching Codex model catalog')
+                    return self.respond(200, catalog(backend.model_list()))
                 if path == '/v1/models':
                     self.stage('fetching upstream model catalog')
                     data = backend.model_list()

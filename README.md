@@ -241,3 +241,23 @@ Messages 用量按标准 OpenAI 计数约定映射：`prompt_tokens` 包含 `pro
 Responses 实机联调前补充：参考 LiteLLM 的 custom tool 适配保留 grammar 说明；自定义工具输入仍完整解码后交付，保留原始换行、引号与 Unicode，不将错误 JSON 当成可执行补丁。完成事件按 output_index 顺序发送，与最终 output 数组一致。流式中途失败使用 `response.failed`，保留 response ID、连续 sequence_number 与错误说明；非流式/响应头发出前继续返回正常 HTTP 错误。依据 [Codex SSE 消费端](https://github.com/openai/codex/blob/main/codex-rs/codex-api/src/sse/responses.rs) 与 [错误解析](https://github.com/openai/codex/blob/main/codex-rs/codex-api/src/sse/responses_error.rs)，普通 error 事件并不能让所有自定义错误码被客户端正确处理。
 
 Computer Use 边界：客户端以普通 function/custom 工具提供浏览器、截图、点击等能力时，走现有工具调用及图片回传；视觉操作仍要求所选模型支持图像理解。原生 computer 工具及 computer_call/computer_call_output 暂不支持，网关本身不操作桌面。namespace 工具、服务端 tool_search 和动态工具发现仍未适配，不能声称覆盖 Codex 所有工具模式。
+
+### Codex 桌面端远程模型目录
+
+`GET /codex/models` 返回 Codex 的 `models` 元数据数组，模型 ID 来自当前账号的上游目录，沿用现有目录刷新与缓存机制。`/v1/models` 继续保持 OpenAI/Anthropic 模型列表格式。支持客户端附带 `client_version` 查询参数；当前输出通用基础字段，不根据版本猜测能力。
+
+从本地 `models.json` 切换时，删除顶层 `model_catalog_json` 配置，在现有 provider 表内添加：
+
+```toml
+[model_providers.codeagent]
+name = "CodeAgent Gateway"
+base_url = "http://127.0.0.1:8787/v1"
+model_catalog_url = "http://127.0.0.1:8787/codex/models"
+wire_api = "responses"
+requires_openai_auth = false
+supports_websockets = false
+```
+
+合并到已有表，不能重复定义。顶层 `model`、`model_provider = "codeagent"`、`web_search = "disabled"` 保留在所有表之前。重启桌面客户端，在模型选择器中选择真实模型 ID。若未拉取目录，检查 `features.api_key_model_discovery` 是否被关闭，或是否仍有生效的本地 `model_catalog_json` 覆盖配置。
+
+基础指令来自固定版本的 Codex `gpt-6.2-sol`，仅将开头 GPT-6 身份改成通用 AI coding agent；来源与 Apache-2.0 许可见 `codeagent_gateway/assets/CODEX_NOTICE` 和 `CODEX_LICENSE`。同时输出兼容 `base_instructions` 和新 `model_messages.instructions_template`。不复制 GPT 的能力参数：不提供未经验证的推理档位，输入声明为文本，不启用原生搜索或 Responses Lite；工具输出截断预算采用官方最小示例的 10000 tokens。仅当上游明确提供 context_window 时发布上下文窗口，否则由客户端默认处理，不能将客户端默认值理解为模型真实上限。
