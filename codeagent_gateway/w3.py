@@ -386,6 +386,14 @@ class W3Session:
                             custom = {}
                     if not isinstance(custom, dict):
                         custom = {}
+                    # Publish only explicit reasoning defaults, never the raw catalog.
+                    # A boolean switch is not a list of effort levels.
+                    thinking = custom.get('enable_thinking')
+                    effort = custom.get('reasoning_effort')
+                    if type(thinking) is bool:
+                        item['enable_thinking'] = thinking
+                    if isinstance(effort, str) and effort:
+                        item['reasoning_effort'] = effort
                     for target, keys in (('context_window', ('contextWindow', 'context_window', 'context_length')),
                                          ('max_input_tokens', ('maxInputTokens', 'max_input_tokens')),
                                          ('max_output_tokens', ('maxOutputTokens', 'max_output_tokens', 'maxTokens'))):

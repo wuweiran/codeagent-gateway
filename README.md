@@ -260,7 +260,7 @@ supports_websockets = false
 
 合并到已有表，不能重复定义。顶层 `model`、`model_provider = "codeagent"`、`web_search = "disabled"` 保留在所有表之前。重启桌面客户端，在模型选择器中选择真实模型 ID。若未拉取目录，检查 `features.api_key_model_discovery` 是否被关闭，或是否仍有生效的本地 `model_catalog_json` 覆盖配置。
 
-基础指令来自固定版本的 Codex `gpt-6.2-sol`，仅将开头 GPT-6 身份改成通用 AI coding agent；来源与 Apache-2.0 许可见 `codeagent_gateway/assets/CODEX_NOTICE` 和 `CODEX_LICENSE`。同时输出兼容 `base_instructions` 和新 `model_messages.instructions_template`。不复制 GPT 的能力参数：不提供未经验证的推理档位，输入声明为文本，不启用原生搜索或 Responses Lite；工具输出截断预算采用官方最小示例的 10000 tokens。仅当上游明确提供 context_window 时发布上下文窗口，否则由客户端默认处理，不能将客户端默认值理解为模型真实上限。
+基础指令来自固定版本的 Codex `gpt-6.2-sol`，仅将开头 GPT-6 身份改成通用 AI coding agent；来源与 Apache-2.0 许可见 `codeagent_gateway/assets/CODEX_NOTICE` 和 `CODEX_LICENSE`。同时输出兼容 `base_instructions` 和新 `model_messages.instructions_template`。不复制 GPT 的能力参数：仅转换上游明确声明的推理默认值与开关，不猜测完整档位范围；输入声明为文本，不启用原生搜索或 Responses Lite；工具输出截断预算采用官方最小示例的 10000 tokens。仅当上游明确提供 context_window 时发布上下文窗口，否则由客户端默认处理，不能将客户端默认值理解为模型真实上限。
 
 ### Responses 工具搜索与拒绝输出
 
@@ -271,3 +271,5 @@ supports_websockets = false
 上游 refusal 转成 refusal 内容块及 `response.refusal.delta/done`，历史回传转换为 assistant 文本；content_filter 转成 incomplete，原因 content_filter。被过滤或截断的工具调用不发送可执行完成事件。显式 phase 保留并区分消息边界；上游未提供时不推断。真实 thinking 签名支持同模型回放。Codex 默认工具撤销通知按顺序处理，后续声明可恢复。详见 [两轮改动实机验收](docs/responses-validation.md)。
 
 Responses 进一步支持 `partial_answer` 阶段、明文 `agent_message` 来源保留、按历史最后更新覆盖请求基线的 `configuration_update.reasoning.effort`，以及客户端执行的 `local_shell` 声明、调用生成和历史结果配对。agent 消息以标注身份的文本数据适配；不声明原生多 agent 角色。shell 参数校验完成后才交给客户端执行，网关不执行命令。模型目录不自动启用未经验证的 effort 档位。最小请求与限制见[实机验收补充](docs/responses-validation.md#补充phaseagent-消息配置更新与旧-shell)。
+
+`/codex/models` 自动转换上游 `customConfig`（对象或 JSON 字符串）中的明确思考默认值：`reasoning_effort` 发布为已知可选项和默认值；存在布尔 `enable_thinking` 时可提供 `none` 关闭项，false 默认关闭。只有 enable_thinking=true 而没有明确 effort 时不猜测开启档位，仍保留空列表。完整低/中/高等范围不能从单个默认值推导；官方客户端另有 settings.modelCapabilities 配置，该数据尚未接入。每个 supported_reasoning_levels 条目生成必填 description。未知档位不改名或猜测（例如不把 max 自动映射为 xhigh）。使用本地 model_catalog_json 的客户端需重新保存目录 JSON 并重启才能看到变化。

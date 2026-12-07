@@ -8,6 +8,30 @@ def instructions():
     return files('codeagent_gateway').joinpath('assets/codex_instructions.md').read_text(encoding='utf-8')
 
 
+def reasoning_options(row):
+    """Translate explicit defaults without inventing an upstream effort range."""
+    from .responses_history import EFFORTS
+    effort = row.get('reasoning_effort')
+    switch = row.get('enable_thinking')
+    levels = []
+    if type(switch) is bool:
+        levels.append({'effort': 'none', 'description': '关闭思考'})
+    if isinstance(effort, str) and effort in EFFORTS and effort != 'none':
+        levels.append({'effort': effort, 'description': '上游声明的默认推理强度：' + effort})
+    elif effort == 'none' and not levels:
+        levels.append({'effort': 'none', 'description': '上游声明的默认推理强度：none'})
+    result = {'supported_reasoning_levels': levels}
+    if switch is False:
+        result['default_reasoning_level'] = 'none'
+    elif isinstance(effort, str) and effort in EFFORTS and not (switch is True and effort == 'none'):
+        result['default_reasoning_level'] = effort
+    # enable_thinking=true alone cannot express the enabled/default state as a
+    # Codex effort enum. Omit a misleading sole "none" selection in that case.
+    if switch is True and not any(v['effort'] != 'none' for v in levels):
+        result['supported_reasoning_levels'] = []
+    return result
+
+
 def catalog(rows):
     prompt = instructions()
     models = []
@@ -17,7 +41,7 @@ def catalog(rows):
             'description': 'CodeAgent gateway model',
             'base_instructions': prompt,
             'model_messages': {'instructions_template': prompt},
-            'supported_reasoning_levels': [],
+            **reasoning_options(row),
             'shell_type': 'shell_command', 'visibility': 'list',
             'supported_in_api': True, 'priority': len(models),
             'support_verbosity': False,

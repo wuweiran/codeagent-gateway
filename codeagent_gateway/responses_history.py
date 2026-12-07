@@ -4,6 +4,7 @@ import json
 from .errors import require
 
 SHELL_NAME = '__gateway_local_shell'
+EFFORTS = ('none', 'minimal', 'low', 'medium', 'high', 'xhigh')
 PHASES = (None, 'commentary', 'partial_answer', 'final_answer')
 
 
@@ -50,7 +51,7 @@ def prepare_history(raw):
             require(set(item) <= {'type', 'reasoning'}, 'Unsupported configuration_update field')
             reasoning = item.get('reasoning')
             require(isinstance(reasoning, dict) and set(reasoning) == {'effort'}
-                    and reasoning['effort'] in ('none', 'minimal', 'low', 'medium', 'high', 'xhigh'),
+                    and reasoning['effort'] in EFFORTS,
                     'configuration_update requires a supported reasoning.effort')
             baseline = raw.get('reasoning')
             require(baseline is None or isinstance(baseline, dict), 'reasoning must be an object')
