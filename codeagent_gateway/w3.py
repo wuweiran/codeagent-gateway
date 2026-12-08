@@ -407,9 +407,9 @@ class W3Session:
                         item['enable_thinking'] = thinking
                     if isinstance(effort, str) and effort:
                         item['reasoning_effort'] = effort
-                    for target, keys in (('context_window', ('contextWindow', 'context_window', 'context_length')),
-                                         ('max_input_tokens', ('maxInputTokens', 'max_input_tokens')),
-                                         ('max_output_tokens', ('maxOutputTokens', 'max_output_tokens', 'maxTokens'))):
+                    for target, keys in (('context_window', ('context', 'contextWindow', 'context_window', 'context_length')),
+                                         ('max_input_tokens', ('input', 'maxInputTokens', 'max_input_tokens')),
+                                         ('max_output_tokens', ('output', 'maxOutputTokens', 'max_output_tokens', 'maxTokens'))):
                         for source in (row, custom):
                             for key in keys:
                                 value = source.get(key)

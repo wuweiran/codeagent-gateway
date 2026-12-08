@@ -86,7 +86,7 @@ def main(argv=None):
             print('\n' + styled(f'可用模型（{len(catalog)} 个，以下为真实 ID）', '1'))
             for model in catalog:
                 limits = ', '.join(f'{dict(context_window="上下文", max_input_tokens="输入", max_output_tokens="输出")[key]}: {model[key]:,}' for key in ('context_window', 'max_input_tokens', 'max_output_tokens') if key in model)
-                print(f'  {model["id"]}  [{limits or "上游未报告 token 上限"}]')
+                print(f'  {model["id"]}  [{limits or "网关未提取到 token 上限"}]')
             port, concurrency = config.get('port', 8787), config.get('max_concurrent', 3)
             if type(port) is not int or not 1024 <= port <= 65535 or type(concurrency) is not int or not 1 <= concurrency <= 32:
                 raise GatewayError('port 应为 1024–65535，max_concurrent 应为 1–32')
