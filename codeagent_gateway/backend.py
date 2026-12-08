@@ -127,12 +127,13 @@ class Transport:
             elif parsed.path.endswith('/chat/completions'):
                 try:
                     raw = error.read(65537)
-                    if len(raw) <= 65536:
-                        diagnostic = upstream_error_summary(raw, body, headers)
+                    diagnostic = upstream_error_summary(raw[:65536])
+                    if len(raw) > 65536:
+                        diagnostic = (diagnostic or '') + ' [error body truncated at 64 KiB]'
                 except (OSError, ValueError):
                     pass
             error.close()
-            # Do not expose raw upstream error bodies: they may contain tokens/prompts.
+            # Inference errors retain raw details; authentication diagnostics remain separate.
             failure = GatewayError(f'Upstream HTTP {status}; check model, credentials and service permissions',
                                    status if 400 <= status <= 599 else 502, 'upstream_error', headers=retry_headers)
             if diagnostic and parsed.path.endswith('/chat/completions'):

@@ -204,11 +204,11 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(self.call('/v1/responses', body)[0], 200)
         self.assertEqual(json.loads(self.upstream.calls[-1]['messages'][0]['tool_calls'][0]['function']['arguments']), {'input': 'patch body'})
 
-    def test_upstream_http_error_is_sanitized(self):
+    def test_upstream_http_error_preserves_body(self):
         self.upstream.mode = 'unauthorized'
         status, raw = self.call('/v1/responses', {'model': 'public', 'input': 'hi'})
         self.assertEqual(status, 401)
-        self.assertNotIn('SECRET', raw)
+        self.assertIn('SECRET', raw)
 
     def test_partial_stream_is_not_success(self):
         self.upstream.mode = 'truncated'

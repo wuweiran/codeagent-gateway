@@ -1,4 +1,4 @@
-"""Bounded, redacted error summaries for the W3 token handoff only."""
+"""Separate authentication diagnostics and readable upstream inference errors."""
 import json
 import re
 from urllib.parse import quote, quote_plus
@@ -48,35 +48,8 @@ def token_error_summary(raw, body, headers):
     return ''.join(c if c.isprintable() else ' ' for c in text)[:500]
 
 
-def upstream_error_summary(raw, body, headers):
-    """Expose bounded business fields, not arbitrary response bodies or nested data."""
-    try:
-        value = json.loads(raw)
-    except (ValueError, UnicodeError):
-        return None
-    if not isinstance(value, dict):
-        return None
-    allowed = ('code', 'error_code', 'errorCode', 'message', 'msg')
-    selected = {}
-    for source in (value, value.get('error')):
-        if isinstance(source, dict):
-            for key in allowed:
-                if isinstance(source.get(key), (str, int)) and not isinstance(source[key], bool):
-                    selected[key] = source[key]
-    if not selected:
-        return None
-    # Collect request text recursively so a verbatim echoed prompt/tool payload is removed.
-    secrets = {}
-    def collect(item):
-        if isinstance(item, str) and item:
-            secrets[str(len(secrets))] = item
-        elif isinstance(item, dict):
-            for child in item.values():
-                collect(child)
-        elif isinstance(item, list):
-            for child in item:
-                collect(child)
-    collect(body)
-    # Reuse redaction, control-character removal and output size limits.
-    normalized = {('errorCode' if k == 'error_code' else k): v for k, v in selected.items()}
-    return token_error_summary(json.dumps(normalized).encode(), secrets, headers)
+def upstream_error_summary(raw, body=None, headers=None):
+    """Readable raw inference error; preserve identifiers and parameter values."""
+    text = raw.decode('utf-8', errors='replace') if isinstance(raw, bytes) else str(raw)
+    # Escape terminal control characters without removing diagnostic information.
+    return ''.join(c if c.isprintable() else json.dumps(c)[1:-1] for c in text)[:65536] or None

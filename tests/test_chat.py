@@ -272,7 +272,7 @@ class ChatHTTPTests(unittest.TestCase):
         with caught.exception as error:
             self.assertEqual(error.code, 429)
             self.assertEqual(error.headers['Retry-After'], '7')
-            self.assertNotIn('SECRET', error.read().decode())
+            self.assertIn('SECRET', error.read().decode())
 
     def test_upstream_cookies_retained_inside_transport(self):
         self.up.cookie_test = True

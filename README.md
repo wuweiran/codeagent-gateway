@@ -58,7 +58,7 @@ python -m codeagent_gateway start
 | 响应信息 | 保留原始 ID、时间、模型、多个 choices、拒绝信息、annotations、logprobs、usage 明细、system_fingerprint、service_tier 及扩展字段 |
 | 流式 | 保留各 choice 的 delta、工具参数片段、结束原因、usage chunk；支持 stream_options，检查各 choice 结束及 `[DONE]` |
 | 非流式 | 上游 JSON 响应直接返回；若上游忽略 stream:false 而返回 SSE，则聚合文本、推理、工具调用和 logprobs |
-| 异常 | HTTP 4xx/5xx 状态与数字 Retry-After 保留；错误正文脱敏。开始输出后发生错误会发错误数据帧，不补成功结束标记 |
+| 异常 | HTTP 4xx/5xx 状态与数字 Retry-After 保留；推理 HTTP 错误保留原始正文（最多 64 KiB）。开始输出后发生错误会发错误数据帧，不补成功结束标记 |
 
 上游若忽略 `stream:true` 返回 JSON，网关会转为 SSE，但无法提前输出尚未收到的内容。正常 SSE 流中的未知扩展字段保留；SSE 聚合为 JSON 时，未知扩展字段的增量语义无法一概保证，需实测。
 
@@ -226,7 +226,7 @@ Messages 用量按标准 OpenAI 计数约定映射：`prompt_tokens` 包含 `pro
 - 请求触发模型目录刷新，间隔五分钟；`/v1/models` 和 models 命令主动刷新。成功目录存入配置旁的 `catalog-cache.json`，Windows 使用与会话相同的 DPAPI 保护。临时网络故障或 HTTP 429/500/502/503/504 时，可以使用同账号、同 API 环境、同区域且未超过一天的缓存，并打印提示。认证或权限错误不使用缓存绕过；缓存不包含登录令牌。
 - 推理只对明确返回的 HTTP 429/500/502/503/504 最多重试两次，默认等待 1、2 秒；优先遵循 Retry-After 秒数或 HTTP 日期，等待超过 30 秒则交由客户端处理。等待可取消，计入请求总时限。不重试网络超时、已开始的响应流、普通 4xx，也不自动换模型。客户端 harness 自己可能还有重试，因此端到端次数可能更多。
 - `need-switch-model:true/1` 明确提示模型不可用并停止本层重试；HTTP 499 标记为上游取消，不冒称一定由本地用户触发。
-- HTTP 推理错误读取最多 64 KiB JSON，只提取业务 code/message 等字段，脱敏已知凭据、请求原文、URL 和显式敏感字段，并限长显示。HTML、任意嵌套 data 和原始响应不直接输出；不是完整原文透传。未实现服务端排队协议。
+- HTTP 推理错误显示上游原始正文（JSON 或非 JSON），保留错误码、参数值和请求标识，不再替换为 [identifier]。最多读取 64 KiB 正文，超限明确标记截断；终端控制字符转义显示。仅失败路径处理，不增加成功请求开销，不写 dump 文件，不记录认证请求头。登录凭据交接的诊断策略独立保留。未实现服务端排队协议。
 
 ### 连接复用与请求追踪
 
