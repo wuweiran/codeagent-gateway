@@ -4,6 +4,16 @@ import os
 import sys
 
 
+def configure_output():
+    """Use UTF-8 for Windows console and redirected CLI output before argparse."""
+    if sys.platform != 'win32':
+        return
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, 'reconfigure', None)
+        if reconfigure is not None:
+            reconfigure(encoding='utf-8', errors='backslashreplace')
+
+
 def supports_color(stream):
     if not stream.isatty() or 'NO_COLOR' in os.environ or os.environ.get('TERM') == 'dumb':
         return False

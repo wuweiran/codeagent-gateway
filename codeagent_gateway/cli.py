@@ -5,7 +5,7 @@ import getpass
 import os
 from pathlib import Path
 
-from .console import configure_logging, status, styled, error_text
+from .console import configure_output, configure_logging, status, styled, error_text
 from .backend import Backend
 from .defaults import INFERENCE_HOSTS
 from .errors import GatewayError
@@ -36,6 +36,7 @@ def prompt_login(backend, account=None):
 
 
 def main(argv=None):
+    configure_output()
     parser = argparse.ArgumentParser(description='CodeAgent 本地 API 网关')
     parser.add_argument('--config', type=Path, default=Path('gateway.json'), help='配置文件（默认：./gateway.json）')
     commands = parser.add_subparsers(dest='command', required=True)
