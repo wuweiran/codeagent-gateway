@@ -337,6 +337,19 @@ class W3Session:
         logging.getLogger(__name__).debug('W3 [model-route] %r -> %r', model, target)
         return target
 
+    def requires_thinking(self, model, target):
+        """Honor explicit customConfig true on the entry or routed model."""
+        for model_id in dict.fromkeys((model, target)):
+            custom = self.routes.get(model_id, {}).get('customConfig')
+            if isinstance(custom, str):
+                try:
+                    custom = json.loads(custom)
+                except ValueError:
+                    continue
+            if isinstance(custom, dict) and custom.get('enable_thinking') is True:
+                return True
+        return False
+
     def model_defaults(self, model, target):
         """Merge entry and resolved target defaults without exposing catalog internals."""
         defaults = {}

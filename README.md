@@ -194,7 +194,7 @@ W3 登录沿用 Provider 的授权、轮询、用户验证和刷新端点；原 
 
 终端支持时自动使用少量状态颜色，无额外依赖；重定向输出或设置 `NO_COLOR` 时使用纯文本。不支持 ANSI 的 Windows 终端也自动回退为纯文本。
 
-Auto 模型：网关保留模型目录中的内部路由元数据，并按实机截图解析 `isAutoRoute` / `autoRouteTo` 和顶层或 `customConfig` 内的 `route_models` 字典条目（两层均支持 JSON 字符串）。排除 classifier，按 large → medium → small 优先选目标，否则使用第一个有效候选。不根据模型名称猜测路由，不要求用户填写别名；调试日志会记录入口模型到实际目标的转换。缺少目标、不可识别路由或自指路由明确报错。已按原版 Provider 截图补齐 `modelParam` 默认参数合并（支持对象及 JSON 字符串）：入口模型 → 实际目标模型 → 客户端请求，后者优先。默认参数仅保留在内部，不要求用户配置，也不允许其注入消息、工具或流式设置。显式思考设置会清理冲突的模型默认值；`reasoning_effort` 作为独立参数保留。各模型的 customConfig.enable_thinking 覆盖该模型 modelParam 开关，customConfig.reasoning_effort 仅补该模型缺省值；再按入口 → 目标 → 客户端合并。网关有意保留客户端显式设置优先，不照搬官方客户端强制覆盖用户开关。Chat Completions 未指定思考设置时保留模型默认值，不沿用旧 Umeko 界面的“省略即关闭”约定；Messages 默认关闭；Responses 通过 reasoning.effort 控制思考。
+Auto 模型：网关保留模型目录中的内部路由元数据，并按实机截图解析 `isAutoRoute` / `autoRouteTo` 和顶层或 `customConfig` 内的 `route_models` 字典条目（两层均支持 JSON 字符串）。排除 classifier，按 large → medium → small 优先选目标，否则使用第一个有效候选。不根据模型名称猜测路由，不要求用户填写别名；调试日志会记录入口模型到实际目标的转换。缺少目标、不可识别路由或自指路由明确报错。已按原版 Provider 截图补齐 `modelParam` 默认参数合并（支持对象及 JSON 字符串）：入口模型 → 实际目标模型 → 客户端请求，后者优先。默认参数仅保留在内部，不要求用户配置，也不允许其注入消息、工具或流式设置。显式思考设置会清理冲突的模型默认值；`reasoning_effort` 作为独立参数保留。各模型的 customConfig.enable_thinking 覆盖该模型 modelParam 开关，customConfig.reasoning_effort 仅补该模型缺省值；再按入口 → 目标 → 客户端合并。入口或实际路由模型的 customConfig.enable_thinking 严格为 true 时，最终请求强制 enable_thinking=true，避免标题等关闭思考的请求被上游拒绝；其他情况仍保留客户端显式设置优先。Chat Completions 未指定思考设置时保留模型默认值，不沿用旧 Umeko 界面的“省略即关闭”约定；Messages 默认关闭；Responses 通过 reasoning.effort 控制思考。
 
 ### Claude 请求兼容复查（2026-12-03）
 
@@ -273,3 +273,5 @@ supports_websockets = false
 Responses 进一步支持 `partial_answer` 阶段、明文 `agent_message` 来源保留、按历史最后更新覆盖请求基线的 `configuration_update.reasoning.effort`，以及客户端执行的 `local_shell` 声明、调用生成和历史结果配对。agent 消息以标注身份的文本数据适配；不声明原生多 agent 角色。shell 参数校验完成后才交给客户端执行，网关不执行命令。模型目录不自动启用未经验证的 effort 档位。最小请求与限制见[实机验收补充](docs/responses-validation.md#补充phaseagent-消息配置更新与旧-shell)。
 
 `/codex/models` 自动转换上游 `customConfig`（对象或 JSON 字符串）中的明确思考默认值：`reasoning_effort` 发布为已知可选项和默认值；存在布尔 `enable_thinking` 时可提供 `none` 关闭项，false 默认关闭。只有 enable_thinking=true 而没有明确 effort 时不猜测开启档位，仍保留空列表。完整低/中/高等范围不能从单个默认值推导；官方客户端另有 settings.modelCapabilities 配置，该数据尚未接入。每个 supported_reasoning_levels 条目生成必填 description。未知档位不改名或猜测（例如不把 max 自动映射为 xhigh）。使用本地 model_catalog_json 的客户端需重新保存目录 JSON 并重启才能看到变化。
+
+思考强制开启规则适用于 Messages、Responses、Chat Completions，包括 Auto 路由。仅 customConfig 中的布尔 true 触发；modelParam、字符串 "true"、数字 1 不触发。支持 customConfig 本身为 JSON 字符串。此规则不改写 reasoning_effort，也不改变 thinking.display 的输出展示策略。

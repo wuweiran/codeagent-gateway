@@ -267,6 +267,10 @@ class Backend:
             effort = body['reasoning_effort']
             if not any(key in body for key in thinking_keys) and effort is not None:
                 body['enable_thinking'] = bool(effort) and str(effort).strip().casefold() not in ('', 'none', 'off', '无')
+        # Some catalog models reject enable_thinking=false, including title
+        # requests where Messages supplies its default disabled setting.
+        if self.w3.requires_thinking(entry_model, model):
+            body['enable_thinking'] = True
         if body.get('tools') and body.get('stream'):
             body.setdefault('tool_stream', True)
         headers = self.headers()
