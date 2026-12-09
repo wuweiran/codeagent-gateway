@@ -12,17 +12,21 @@ import logging
 from .errors import GatewayError, require
 
 
-def text_blocks(value):
+def text_block(block, path):
+    require(isinstance(block, dict), f'{path}: content block must be an object')
+    if block.get('type') != 'text':
+        kind = block.get('type')
+        actual = repr(kind[:120]) if isinstance(kind, str) else ('missing' if 'type' not in block else type(kind).__name__)
+        raise GatewayError(f'{path}.type: expected text; received {actual}')
+    require(isinstance(block.get('text'), str), f'{path}.text: expected a string')
+    return block['text']
+
+
+def text_blocks(value, path):
     if isinstance(value, str):
         return value
-    require(isinstance(value, list), 'Messages content must be text or a block array')
-    parts = []
-    for block in value:
-        require(isinstance(block, dict) and block.get('type') == 'text',
-                'This field accepts text blocks only; thinking and other block types are not supported')
-        require(isinstance(block.get('text'), str), 'Text block requires text')
-        parts.append(block['text'])
-    return ''.join(parts)
+    require(isinstance(value, list), f'{path}: expected text or a block array')
+    return ''.join(text_block(block, f'{path}[{index}]') for index, block in enumerate(value))
 
 
 def image_part(block):
@@ -49,18 +53,18 @@ def image_part(block):
     return {'type': 'image_url', 'image_url': {'url': url}}
 
 
-def user_parts(value):
+def user_part(block, path):
+    require(isinstance(block, dict), f'{path}: content block must be an object')
+    if block.get('type') == 'image':
+        return image_part(block)
+    return {'type': 'text', 'text': text_block(block, path)}
+
+
+def user_parts(value, path):
     if isinstance(value, str):
         return [{'type': 'text', 'text': value}]
-    require(isinstance(value, list), 'Content must be text or a block array')
-    parts = []
-    for block in value:
-        require(isinstance(block, dict), 'Invalid content block')
-        if block.get('type') == 'image':
-            parts.append(image_part(block))
-        else:
-            parts.append({'type': 'text', 'text': text_blocks([block])})
-    return parts
+    require(isinstance(value, list), f'{path}: expected text or a block array')
+    return [user_part(block, f'{path}[{index}]') for index, block in enumerate(value)]
 
 
 def packed(parts):
@@ -167,7 +171,7 @@ def to_chat(raw):
             require(type(choice['disable_parallel_tool_use']) is bool, 'disable_parallel_tool_use must be boolean')
             body['parallel_tool_calls'] = not choice['disable_parallel_tool_use']
     if raw.get('system'):
-        body['messages'].append({'role': 'system', 'content': text_blocks(raw['system'])})
+        body['messages'].append({'role': 'system', 'content': text_blocks(raw['system'], 'system')})
     messages = raw.get('messages')
     require(isinstance(messages, list) and messages, 'messages must be a nonempty array')
     pending, used = set(), set()
@@ -186,7 +190,7 @@ def to_chat(raw):
             if config.get('effort') is not None:
                 logging.getLogger('codeagent_gateway').debug('逐轮 effort 提示已接收；当前仅顶层 effort 映射到上游')
         if role in ('system', 'developer'):
-            instruction = text_blocks(content if content is not None else [])
+            instruction = text_blocks(content if content is not None else [], f'messages[{index}].content')
             if instruction:
                 require(not pending, 'System instructions cannot interrupt pending tool results')
                 # Keep mid-conversation instructions at their original position.
@@ -199,8 +203,9 @@ def to_chat(raw):
         require(isinstance(content, list), 'Message content must be text or a block array')
         parts, calls, results, result_images, thoughts, signed_thoughts = [], [], [], [], [], []
         seen_text = False
-        for block in content:
-            require(isinstance(block, dict), 'Invalid content block')
+        for block_index, block in enumerate(content):
+            block_path = f'messages[{index}].content[{block_index}]'
+            require(isinstance(block, dict), f'{block_path}: content block must be an object')
             kind = block.get('type')
             if kind == 'thinking':
                 require(role == 'assistant' and isinstance(block.get('thinking'), str), 'Invalid thinking history')
@@ -215,7 +220,7 @@ def to_chat(raw):
                 require(isinstance(call_id, str) and call_id in pending, 'tool_result must reference a pending tool_use exactly once')
                 require(type(block.get('is_error', False)) is bool, 'is_error must be boolean')
                 pending.remove(call_id)
-                result_parts = user_parts(block.get('content', ''))
+                result_parts = user_parts(block.get('content', ''), block_path + '.content')
                 images = [p for p in result_parts if p['type'] == 'image_url']
                 text = ''.join(p['text'] for p in result_parts if p['type'] == 'text')
                 if images:
@@ -234,7 +239,7 @@ def to_chat(raw):
                 used.add(call_id)
                 calls.append({'id': call_id, 'type': 'function', 'function': {'name': name, 'arguments': json.dumps(block['input'], ensure_ascii=False)}})
             else:
-                parts.extend(user_parts([block]) if role == 'user' else [{'type': 'text', 'text': text_blocks([block])}])
+                parts.append(user_part(block, block_path) if role == 'user' else {'type': 'text', 'text': text_block(block, block_path)})
                 seen_text = True
         require(not pending, 'Missing tool_result for preceding tool_use')
         body['messages'].extend(results)

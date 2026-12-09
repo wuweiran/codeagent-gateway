@@ -311,9 +311,25 @@ class ProtocolTests(unittest.TestCase):
         response.headers = {'Content-Type': 'text/event-stream'}
         self.assertEqual(list(read_events(response)), [{'choices': []}, {'usage': {}}])
 
-    def test_thinking_is_explicitly_unsupported(self):
+    def test_invalid_message_blocks_report_location(self):
         with self.assertRaises(GatewayError):
             parse_request('messages', {'model': 'x', 'messages': [{'role': 'assistant', 'content': [{'type': 'thinking', 'thinking': 'private'}]}]})
+        invalid = {'type': 'document', 'text': 'PRIVATE-CONTENT'}
+        valid = {'type': 'text', 'text': 'ok'}
+        cases = [({'system': [valid, invalid], 'messages': [{'role': 'user', 'content': 'hi'}]}, 'system[1].type')]
+        for role in ('system', 'developer', 'user', 'assistant'):
+            cases.append(({'messages': [{'role': role, 'content': [valid, invalid]}]}, 'messages[0].content[1].type'))
+        cases.append(({'messages': [
+            {'role': 'assistant', 'content': [{'type': 'tool_use', 'id': 'call_a', 'name': 'read_file', 'input': {}}]},
+            {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 'call_a', 'content': [valid, invalid]}]}]},
+            'messages[1].content[0].content[1].type'))
+        for body, path in cases:
+            with self.subTest(path=path, role=body.get('messages', [{}])[0].get('role')):
+                with self.assertRaises(GatewayError) as caught:
+                    parse_request('messages', {'model': 'x', **body})
+                self.assertIn(path, str(caught.exception))
+                self.assertIn("received 'document'", str(caught.exception))
+                self.assertNotIn('PRIVATE-CONTENT', str(caught.exception))
 
     def test_request_does_not_mutate_history(self):
         body = {'model': 'x', 'messages': [{'role': 'developer', 'content': 'test'}]}
