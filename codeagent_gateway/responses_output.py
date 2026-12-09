@@ -211,7 +211,13 @@ class ResponsesOutput(Output):
         if self.finish not in ('stop', 'tool_calls', 'length', 'content_filter'):
             raise bad('Missing or unsupported upstream finish reason')
         if self.finish in ('length', 'content_filter') and any('output_index' in c for c in self.calls.values()):
-            raise bad('Upstream truncated a streamed tool call; no tool completion was emitted')
+            diagnostics = {
+                'finish_reason': self.finish,
+                'output_limits': self.request.context.get('upstream_output_limits'),
+                'usage': self.raw_usage or None,
+            }
+            raise bad('Upstream truncated a streamed tool call; no tool completion was emitted; '
+                      + json.dumps(diagnostics, ensure_ascii=True, separators=(',', ':')))
         if self.signature and 'reasoning' not in self.slots:
             raise bad('Upstream signature has no reasoning content')
         if self.signature and self.finish not in ('length', 'content_filter'):

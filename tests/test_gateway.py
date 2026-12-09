@@ -47,6 +47,9 @@ class Upstream(BaseHTTPRequestHandler):
             events = [{'error': {'message': 'SECRET-UPSTREAM-CREDENTIAL'}}]
         elif self.server.mode == 'truncated':
             events = [chunk({'content': 'partial'})]
+        elif self.server.mode in ('length', 'content_filter'):
+            events = [chunk({'tool_calls': [{'index': 0, 'id': 'call_fixture',
+                       'function': {'name': 'read_file', 'arguments': '{"path":'}}]}, self.server.mode)]
         elif self.server.mode == 'tool':
             events = [chunk({'tool_calls': [{'index': 0, 'id': 'call_fixture', 'function': {'name': 'read_', 'arguments': '{"path":'}}]}),
                       chunk({'tool_calls': [{'index': 0, 'function': {'name': 'file', 'arguments': '"hello.txt"}'}}]}, 'tool_calls')]
@@ -218,6 +221,23 @@ class GatewayTests(unittest.TestCase):
         self.assertNotIn('response.completed', raw)
         status, _ = self.call('/v1/responses', {'model': 'public', 'input': 'hi'})
         self.assertEqual(status, 502)
+        for reason, limit in (('length', None), ('content_filter', 8192)):
+            self.upstream.mode = reason
+            body = {'model': 'public', 'input': 'hi', 'stream': True,
+                    'tools': [{'type': 'function', **TOOL['function']}]}
+            if limit is not None:
+                body['max_output_tokens'] = limit
+            _, raw = self.call('/v1/responses', body)
+            failed = next(json.loads(line[6:]) for line in raw.splitlines()
+                          if line.startswith('data: ') and '"type": "response.failed"' in line)
+            message = failed['response']['error']['message']
+            details = json.loads(message.split('; ', 2)[2])
+            self.assertEqual(details['finish_reason'], reason)
+            self.assertEqual(details['output_limits'], {'max_tokens': limit or 4096})
+            self.assertEqual(details['output_limits']['max_tokens'], self.upstream.calls[-1]['max_tokens'])
+            self.assertEqual(details['usage'], {'prompt_tokens': 7, 'completion_tokens': 3})
+            self.assertNotIn('response.function_call_arguments.done', raw)
+            self.assertNotIn('response.completed', raw)
 
     def test_error_event_never_leaks_body(self):
         self.upstream.mode = 'error'

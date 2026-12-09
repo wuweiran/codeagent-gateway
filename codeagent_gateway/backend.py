@@ -273,6 +273,9 @@ class Backend:
             body['enable_thinking'] = True
         if body.get('tools') and body.get('stream'):
             body.setdefault('tool_stream', True)
+        # Keep only final wire limits for error diagnostics, after defaults merge.
+        request.context['upstream_output_limits'] = {
+            key: body[key] for key in ('max_tokens', 'max_completion_tokens') if key in body}
         headers = self.headers()
         headers.pop('x-innercc-request-kind', None)
         headers['x-codeagent-request-kind'] = request_kind(body)
