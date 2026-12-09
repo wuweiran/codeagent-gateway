@@ -201,6 +201,7 @@ class Backend:
         require(config.get('backend', 'w3') == 'w3', 'Only CodeAgent is supported; recreate legacy OpenAI configuration with init')
         self.w3 = W3Session(w3_config(config), config_dir / 'session.json', self.transport)
         self.catalog = None
+        self.model_metadata = {}
         self.catalog_checked = 0
         self.catalog_lock = threading.RLock()
         self.mapping = dict(config.get('models', {}))
@@ -218,7 +219,8 @@ class Backend:
     def discover(self):
         with self.catalog_lock:
             result = self.w3.models()
-            self.catalog = {row['id'] for row in result['data']}
+            self.model_metadata = {row['id']: row for row in result['data']}
+            self.catalog = set(self.model_metadata)
             self.catalog_checked = time.monotonic()
             return result
 
@@ -242,7 +244,16 @@ class Backend:
         defaults = self.w3.model_defaults(entry_model, model)
         body = dict(request.body, model=model)
         if request.protocol != 'chat':
-            body.setdefault('max_tokens', self.config.get('max_output_tokens', 4096))
+            if not any(body.get(key) is not None for key in ('max_tokens', 'max_completion_tokens')):
+                limit = self.config.get('max_output_tokens')
+                if limit is None:
+                    # Auto entry and resolved target may both publish constraints.
+                    limits = [self.model_metadata.get(name, {}).get('max_output_tokens')
+                              for name in (entry_model, model)]
+                    limits = [value for value in limits if type(value) is int and value > 0]
+                    limit = min(limits) if limits else None
+                if limit is not None:
+                    body['max_tokens'] = limit
             body.setdefault('enable_thinking', False)
         else:
             if 'max_output_tokens' in self.config and not any(body.get(k) is not None for k in ('max_tokens', 'max_completion_tokens')):

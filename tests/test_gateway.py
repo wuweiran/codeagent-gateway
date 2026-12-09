@@ -233,8 +233,8 @@ class GatewayTests(unittest.TestCase):
             message = failed['response']['error']['message']
             details = json.loads(message.split('; ', 2)[2])
             self.assertEqual(details['finish_reason'], reason)
-            self.assertEqual(details['output_limits'], {'max_tokens': limit or 4096})
-            self.assertEqual(details['output_limits']['max_tokens'], self.upstream.calls[-1]['max_tokens'])
+            self.assertEqual(details['output_limits'], {'max_tokens': limit} if limit else {})
+            self.assertEqual(details['output_limits'].get('max_tokens'), self.upstream.calls[-1].get('max_tokens'))
             self.assertEqual(details['usage'], {'prompt_tokens': 7, 'completion_tokens': 3})
             self.assertNotIn('response.function_call_arguments.done', raw)
             self.assertNotIn('response.completed', raw)

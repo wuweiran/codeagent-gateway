@@ -32,6 +32,26 @@ class ModelsTests(unittest.TestCase):
                                ('responses', {'input': 'hi'})]:
             self.backend.open_completion(parse_request(protocol, {'model': 'real-two', **body}))
             self.assertEqual(self.backend.transport.open.call_args.args[1]['model'], 'real-two')
+            self.assertNotIn('max_tokens', self.backend.transport.open.call_args.args[1])
+        self.backend.w3.models.return_value = {'data': [
+            {'id': 'real-one', 'max_output_tokens': 65536},
+            {'id': 'real-two', 'max_output_tokens': 102400}]}
+        self.backend.discover()
+        for protocol, body in [('messages', {'messages': [{'role': 'user', 'content': 'hi'}]}),
+                               ('responses', {'input': 'hi'})]:
+            for config_limit, client_limit, expected in ((None, None, 102400), (32768, None, 32768),
+                                                         (32768, 8192, 8192)):
+                with self.subTest(protocol=protocol, config=config_limit, client=client_limit):
+                    self.backend.config['max_output_tokens'] = config_limit
+                    raw = {'model': 'real-two', **body}
+                    if client_limit is not None:
+                        raw['max_tokens' if protocol == 'messages' else 'max_output_tokens'] = client_limit
+                    self.backend.open_completion(parse_request(protocol, raw))
+                    self.assertEqual(self.backend.transport.open.call_args.args[1]['max_tokens'], expected)
+        self.backend.config.pop('max_output_tokens')
+        self.backend.w3.resolve_model = Mock(return_value='real-one')
+        self.backend.open_completion(parse_request('responses', {'model': 'real-two', 'input': 'hi'}))
+        self.assertEqual(self.backend.transport.open.call_args.args[1]['max_tokens'], 65536)
 
     def test_login_lists_without_prompt_or_config_mutation(self):
         before = self.path.read_bytes()

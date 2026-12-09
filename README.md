@@ -102,7 +102,7 @@ supports_websockets = false
 | `timeout` | `120` | 单次网络操作超时，单位秒 |
 | `request_timeout` | `600` | 整个推理请求的时限，包含流式输出，单位秒 |
 | `max_concurrent` | `3` | 同时处理的推理请求数，超限返回 429 |
-| `max_output_tokens` | 未设置 | 客户端未指定时使用的输出长度；Messages / Responses 缺省为 4096，Chat Completions 使用上游默认值 |
+| `max_output_tokens` | 未设置 | 客户端未指定时使用的输出长度；Messages / Responses 再回退到模型目录上限，缺失时由上游决定 |
 | `environment_proxy` | `false` | 是否使用环境代理 |
 | `ca_file` | 未设置 | 自定义 CA 的 PEM 文件路径 |
 
@@ -116,7 +116,7 @@ supports_websockets = false
 | `GET /v1/models` | 模型 ID 及上下文、输入、输出上限 |
 | `GET /codex/models` | Codex 模型目录、基础指令和能力元数据 |
 
-上游原始字段 `context`、`input`、`output` 分别转换为 `context_window`、`max_input_tokens`、`max_output_tokens`，同时兼容转换后的字段别名。缺失的上限保持未知。这些值用于目录展示，当前不据此自动裁剪历史或调整输出预算；客户端也未必读取 `/v1/models` 的扩展字段。
+上游原始字段 `context`、`input`、`output` 分别转换为 `context_window`、`max_input_tokens`、`max_output_tokens`，同时兼容转换后的字段别名。缺失的上限保持未知。Messages / Responses 未指定输出预算时，依次使用网关显式配置、目录报告的输出上限；Auto 入口与目标都报告上限时取较小值，均缺失时由上游决定。网关不自动裁剪历史；客户端也未必读取 `/v1/models` 的扩展字段。
 
 推理请求按五分钟间隔触发目录刷新，模型列表查询主动刷新。临时网络故障或可重试 HTTP 错误时，可使用同账号、同环境、同区域且不超过一天的缓存；认证和权限错误直接报告。
 
