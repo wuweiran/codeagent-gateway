@@ -79,6 +79,8 @@ def make_server(backend, key=None, port=8787, max_concurrent=3):
                     data = backend.model_list()
                     # Include Anthropic model-list fields alongside OpenAI's object field.
                     for model in data:
+                        for field in ('modalities', 'vision'):
+                            model.pop(field, None)
                         model.update(type='model', display_name=model['id'], created_at='1970-01-01T00:00:00Z')
                     return self.respond(200, {'object': 'list', 'data': data, 'has_more': False,
                                              'first_id': data[0]['id'] if data else None, 'last_id': data[-1]['id'] if data else None})

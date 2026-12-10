@@ -1,4 +1,5 @@
 """Codex model discovery, independent of the OpenAI/Anthropic model list."""
+import json
 from functools import lru_cache
 from importlib.resources import files
 
@@ -32,6 +33,20 @@ def reasoning_options(row):
     return result
 
 
+def input_modalities(row):
+    """Read the upstream input declaration; output modalities do not imply vision."""
+    modalities = row.get('modalities')
+    if isinstance(modalities, str):
+        try:
+            modalities = json.loads(modalities)
+        except ValueError:
+            return ['text']
+    inputs = modalities.get('input') if isinstance(modalities, dict) else None
+    if not isinstance(inputs, list):
+        return ['text']
+    return [kind for kind in ('text', 'image') if kind in inputs] or ['text']
+
+
 def catalog(rows):
     prompt = instructions()
     models = []
@@ -47,7 +62,7 @@ def catalog(rows):
             'support_verbosity': False,
             'truncation_policy': {'mode': 'tokens', 'limit': 10000},
             'experimental_supported_tools': [],
-            'input_modalities': ['text'],
+            'input_modalities': input_modalities(row),
             'supports_search_tool': False,
             'use_responses_lite': False,
             'upgrade': None,

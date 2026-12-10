@@ -63,7 +63,7 @@ $env:ANTHROPIC_MODEL = "<模型 ID>"
 
 ### Codex
 
-`GET /codex/models` 提供 Codex 模型元数据。可以将目录保存为本地文件，供客户端读取：
+`GET /codex/models` 提供 Codex 模型元数据，`input_modalities` 根据上游 `modalities.input` 声明生成，支持文本和图像；缺失或无效时按文本处理。`/v1/models` 不返回模态扩展字段。可以将目录保存为本地文件，供客户端读取：
 
 ```powershell
 Invoke-WebRequest http://127.0.0.1:8787/codex/models -OutFile "$env:USERPROFILE\.codex\models.json"

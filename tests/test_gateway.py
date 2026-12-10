@@ -4,6 +4,7 @@ from pathlib import Path
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -158,6 +159,21 @@ class GatewayTests(unittest.TestCase):
         self.assertIn('# Autonomy and persistence', model['base_instructions'])
         self.assertFalse(model['use_responses_lite'])
         self.assertNotIn('context_window', model)
+        for declaration, expected in (
+                ('{"input":["text","image"],"output":["text"]}', ['text', 'image']),
+                ({'input': ['text', 'image', 'image']}, ['text', 'image']),
+                ({'input': ['text'], 'output': ['image']}, ['text']),
+                ('invalid json', ['text']), (None, ['text'])):
+            with self.subTest(modalities=declaration):
+                row = {'id': 'actual', 'modalities': declaration, 'vision': True}
+                with patch.object(self.backend.w3, 'models', return_value={'data': [row]}):
+                    _, raw = self.call('/v1/models')
+                    public = json.loads(raw)['data'][0]
+                    self.assertNotIn('modalities', public)
+                    self.assertNotIn('vision', public)
+                    _, raw = self.call('/codex/models')
+                    self.assertEqual(json.loads(raw)['models'][0]['input_modalities'], expected)
+                    self.assertIn('modalities', self.backend.model_metadata['actual'])
         status, _ = self.call('/v1/responses', {'model': 'missing', 'input': 'hi'})
         self.assertEqual(status, 404)
         self.assertFalse(self.upstream.calls)
