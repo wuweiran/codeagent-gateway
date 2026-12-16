@@ -61,7 +61,9 @@ def catalog(rows):
             'supported_in_api': True, 'priority': len(models),
             'support_verbosity': False,
             'truncation_policy': {'mode': 'tokens', 'limit': 10000},
-            'experimental_supported_tools': [],
+            'experimental_supported_tools': [
+                'request_user_input_async', 'send_message_to_user_async', 'clock',
+            ],
             'input_modalities': input_modalities(row),
             'supports_search_tool': False,
             'use_responses_lite': False,
