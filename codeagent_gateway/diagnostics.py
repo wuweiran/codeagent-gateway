@@ -53,3 +53,33 @@ def upstream_error_summary(raw, body=None, headers=None):
     text = raw.decode('utf-8', errors='replace') if isinstance(raw, bytes) else str(raw)
     # Escape terminal control characters without removing diagnostic information.
     return ''.join(c if c.isprintable() else json.dumps(c)[1:-1] for c in text)[:65536] or None
+
+
+def request_size_summary(body, wire_bytes):
+    """Measure serialized inference fields only after a 413; never include their content."""
+    def size(value):
+        return len(json.dumps(value, ensure_ascii=False).encode('utf-8'))
+
+    messages = body.get('messages', [])
+    image_bytes = image_count = 0
+    pending = [messages]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            if value.get('type') in ('image_url', 'input_image', 'image'):
+                image_bytes += size(value)
+                image_count += 1
+            else:
+                pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+    tools = sum(size(body[key]) for key in ('tools', 'functions') if key in body)
+    result = {
+        'total_bytes': wire_bytes,
+        'messages_bytes_including_images': size(messages) if 'messages' in body else 0,
+        'image_blocks_bytes_within_messages': image_bytes,
+        'image_count': image_count,
+        'tool_definitions_bytes': tools,
+        'message_count': len(messages) if isinstance(messages, list) else None,
+    }
+    return json.dumps(result, separators=(',', ':'))

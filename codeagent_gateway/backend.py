@@ -14,7 +14,7 @@ import urllib.request
 from urllib.parse import urlsplit
 
 from .errors import GatewayError, require
-from .diagnostics import token_error_summary, upstream_error_summary
+from .diagnostics import token_error_summary, upstream_error_summary, request_size_summary
 from .streaming import read_events
 from .defaults import w3_config
 from .w3 import W3Session
@@ -138,6 +138,8 @@ class Transport:
                                    status if 400 <= status <= 599 else 502, 'upstream_error', headers=retry_headers)
             if diagnostic and parsed.path.endswith('/chat/completions'):
                 failure.args = (f'Upstream HTTP {status}: {diagnostic}',)
+            if status == 413 and parsed.path.endswith('/chat/completions') and isinstance(body, dict):
+                failure.args = (str(failure) + '; request_size=' + request_size_summary(body, len(request.data or b'')),)
             if switch_model:
                 failure.args = (str(failure) + '; service requests a different model',)
                 failure.code = 'model_unavailable'
