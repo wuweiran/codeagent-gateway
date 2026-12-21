@@ -102,8 +102,35 @@ class Transport:
         parsed = urlsplit(url)
         require(parsed.scheme in ('https', 'http') and parsed.hostname and not parsed.username and not parsed.password,
                 'Invalid configured endpoint URL')
+        data = None if body is None else json.dumps(body, ensure_ascii=False).encode('utf-8')
+        if (data is not None and len(data) > 4 * 1024 * 1024
+                and parsed.path.endswith('/chat/completions') and isinstance(body, dict)):
+            # Empty text is valid chat content; an empty image URL is not.
+            # Copy only changed messages so the client's history remains intact.
+            messages = body.get('messages')
+            cleared = 0
+            if isinstance(messages, list):
+                messages = list(messages)
+                for index, message in enumerate(messages):
+                    if not isinstance(message, dict) or not isinstance(message.get('content'), list):
+                        continue
+                    parts = []
+                    for part in message['content']:
+                        if isinstance(part, dict) and part.get('type') in ('image_url', 'input_image', 'image'):
+                            parts.append({'type': 'text', 'text': ''})
+                            cleared += 1
+                        else:
+                            parts.append(part)
+                    messages[index] = dict(message, content=parts)
+            if cleared:
+                before = len(data)
+                body = dict(body, messages=messages)
+                data = json.dumps(body, ensure_ascii=False).encode('utf-8')
+                logging.getLogger('codeagent_gateway').warning(
+                    '上游请求超过 4 MiB，已清空图片内容 | images=%d | bytes=%d -> %d',
+                    cleared, before, len(data))
         request = urllib.request.Request(url, headers={'Content-Type': 'application/json', **(headers or {})},
-                                         data=None if body is None else json.dumps(body, ensure_ascii=False).encode('utf-8'))
+                                         data=data)
         try:
             return self.opener.open(request, timeout=timeout or self.timeout)
         except urllib.error.HTTPError as error:

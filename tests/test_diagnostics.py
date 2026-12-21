@@ -56,3 +56,37 @@ class DiagnosticTests(unittest.TestCase):
             self.assertNotIn('PRIVATEIMAGE', error)
             self.assertNotIn('private_tool', error)
             self.assertNotIn('中文消息', error)
+
+        # Exercise the final wire body at and above the byte boundary.
+        limit = 4 * 1024 * 1024
+        for proxy in (False, True):
+            transport = Transport({'environment_proxy': proxy})
+            transport.opener.open = Mock(return_value=object())
+            for extra in (0, 1):
+                large = json.loads(json.dumps(body))
+                large['messages'].append({'role': 'tool', 'tool_call_id': 'call_1', 'content': 'keep result'})
+                base = len(json.dumps(large, ensure_ascii=False).encode())
+                large['messages'][0]['content'][0]['text'] += 'x' * (limit - base + extra)
+                original = json.dumps(large, ensure_ascii=False)
+                if extra:
+                    with self.assertLogs('codeagent_gateway', level='WARNING') as logs:
+                        transport.open('https://example.test/chat/completions', large)
+                    self.assertEqual(len(logs.output), 1)
+                    self.assertIn('images=1', logs.output[0])
+                    self.assertNotIn('PRIVATEIMAGE', logs.output[0])
+                else:
+                    with self.assertNoLogs('codeagent_gateway', level='WARNING'):
+                        transport.open('https://example.test/chat/completions', large)
+                sent = json.loads(transport.opener.open.call_args.args[0].data)
+                self.assertEqual(sent['messages'][0]['content'][1],
+                                 {'type': 'text', 'text': ''} if extra else large['messages'][0]['content'][1])
+                self.assertEqual(sent['messages'][0]['content'][0], large['messages'][0]['content'][0])
+                self.assertEqual(sent['messages'][1], large['messages'][1])
+                self.assertEqual(sent['tools'], large['tools'])
+                self.assertEqual(json.dumps(large, ensure_ascii=False), original)
+            # Other endpoints and oversized text-only requests stay untouched.
+            for path, payload in (('/oauth/getToken', large),
+                                  ('/chat/completions', {'messages': [{'role': 'user', 'content': 'x' * limit}]})):
+                with self.assertNoLogs('codeagent_gateway', level='WARNING'):
+                    transport.open('https://example.test' + path, payload)
+                self.assertEqual(json.loads(transport.opener.open.call_args.args[0].data), payload)
