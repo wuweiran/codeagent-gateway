@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand};
 use codeagent_gateway::{
     backend::Backend,
+    console,
     error::{Error, Result, require},
 };
 use serde_json::{Value, json};
@@ -67,19 +68,24 @@ async fn login(b: &Backend, account: Option<&str>) -> Result<()> {
         io::stdin().read_line(&mut a)?;
         a.trim().into()
     };
-    let password = rpassword::prompt_password("W3 密码（直接回车使用浏览器登录）：")?;
+    let password = console::password()?;
     b.login(&account, &password).await?;
-    println!("登录成功，状态已保存在本机。");
+    console::status("登录成功", "登录状态已保存在本机，不保存密码。", "32");
     Ok(())
 }
 async fn run(cli: Cli) -> Result<()> {
     if let Command::Init { region } = &cli.command {
         initialize(&cli.config, region)?;
-        println!("已创建 {}", cli.config.display());
+        console::status(
+            "已创建",
+            &format!("{}。下一步：codeagent-gateway start", cli.config.display()),
+            "36",
+        );
         return Ok(());
     }
     if matches!(cli.command, Command::Start { .. }) && !cli.config.exists() {
         initialize(&cli.config, "auto")?;
+        console::status("已创建", &cli.config.display().to_string(), "36");
     }
     let config: Value = serde_json::from_slice(&std::fs::read(&cli.config)?)?;
     let dir = cli.config.canonicalize()?.parent().unwrap().to_path_buf();
@@ -127,27 +133,7 @@ async fn run(cli: Cli) -> Result<()> {
         }
     };
     require(!models.is_empty(), "当前账号没有可用模型")?;
-    println!("可用模型（{} 个）", models.len());
-    for m in models {
-        let limits: [(&str, &str); 3] = [
-            ("context_window", "上下文"),
-            ("max_input_tokens", "输入"),
-            ("max_output_tokens", "输出"),
-        ];
-        let limits: Vec<_> = limits
-            .into_iter()
-            .filter_map(|(k, label)| m[k].as_u64().map(|n| format!("{label}: {n}")))
-            .collect();
-        println!(
-            "  {} [{}]",
-            m["id"].as_str().unwrap_or(""),
-            if limits.is_empty() {
-                "网关未提取到 token 上限".into()
-            } else {
-                limits.join(", ")
-            }
-        );
-    }
+    console::print_models(&models);
     let port = config["port"].as_u64().unwrap_or(8787);
     let concurrent = config["max_concurrent"].as_u64().unwrap_or(3);
     require(
@@ -157,24 +143,12 @@ async fn run(cli: Cli) -> Result<()> {
     let router = codeagent_gateway::server::router(b, concurrent as usize)?;
     let listener =
         tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port as u16)).await?;
-    println!(
-        "\nCodeAgent Gateway {}\n服务就绪 http://127.0.0.1:{port}\n",
-        env!("CARGO_PKG_VERSION")
-    );
-    for path in [
-        "/v1/chat/completions",
-        "/v1/responses",
-        "/v1/messages",
-        "/v1/messages/count_tokens",
-        "/v1/models",
-        "/codex/models",
-    ] {
-        println!("  http://127.0.0.1:{port}{path}");
-    }
-    println!("\nAPI key：填写 local 即可。按 Ctrl+C 停止。");
+    console::print_banner(port as u16);
     axum::serve(listener, router)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
+            println!();
+            console::status("已停止", "网关已关闭。", "36");
         })
         .await
         .map_err(Error::from)
@@ -182,16 +156,9 @@ async fn run(cli: Cli) -> Result<()> {
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
-    tracing_subscriber::fmt()
-        .with_env_filter(if cli.debug {
-            "codeagent_gateway=debug"
-        } else {
-            "codeagent_gateway=info"
-        })
-        .with_target(false)
-        .init();
+    console::configure_logging(cli.debug);
     if let Err(e) = run(cli).await {
-        eprintln!("错误：{e}");
+        console::status("错误", &console::error_text(&e), "31");
         std::process::exit(1);
     }
 }

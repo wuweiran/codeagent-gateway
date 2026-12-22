@@ -1,5 +1,6 @@
 use crate::{
     backend::Backend,
+    console::RequestLog,
     error::{Error, Result, uid},
     output::{Event, Output},
     protocol,
@@ -24,7 +25,6 @@ struct App {
     timeout: Duration,
 }
 fn failure(e: Error, anthropic: bool) -> Response {
-    tracing::error!(status=e.status,error=%e,"请求失败");
     let mut response = (
         StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_GATEWAY),
         Json(e.body(anthropic)),
@@ -68,38 +68,54 @@ async fn models(State(app): State<App>) -> Response {
             }
             (StatusCode::OK,Json(json!({"object":"list","data":rows,"has_more":false,"first_id":rows.first().map(|v|&v["id"]),"last_id":rows.last().map(|v|&v["id"])}))).into_response()
         }
-        Err(e) => failure(e, false),
+        Err(e) => {
+            tracing::error!("{}", crate::console::error_text(&e));
+            failure(e, false)
+        }
     }
 }
 async fn codex(State(app): State<App>) -> Response {
     match app.backend.models(true).await {
         Ok(rows) => Json(crate::catalog::codex(&rows)).into_response(),
-        Err(e) => failure(e, false),
+        Err(e) => {
+            tracing::error!("{}", crate::console::error_text(&e));
+            failure(e, false)
+        }
     }
 }
 async fn handler(State(app): State<App>, request: HttpRequest) -> Response {
     let anthropic = request.uri().path().starts_with("/v1/messages");
     let id = uid("")[..8].to_string();
     let started = tokio::time::Instant::now();
-    tracing::info!(request_id=%id,path=request.uri().path(),"收到请求");
+    tracing::info!(
+        "[{}] 收到请求 {} {}",
+        id,
+        request.method(),
+        request.uri().path()
+    );
+    let log = Arc::new(RequestLog::new(id, started));
     match tokio::time::timeout(
         app.timeout,
-        prepare(app.clone(), request, id.clone(), started),
+        prepare(app.clone(), request, log.clone(), started),
     )
     .await
     {
         Ok(Ok(response)) => response,
-        Ok(Err(e)) => failure(e, anthropic),
-        Err(_) => failure(
-            Error::new(504, "request_timeout", "请求等待超过总时限"),
-            anthropic,
-        ),
+        Ok(Err(e)) => {
+            log.error(&e);
+            failure(e, anthropic)
+        }
+        Err(_) => {
+            let e = Error::new(504, "request_timeout", "请求等待超过总时限");
+            log.error(&e);
+            failure(e, anthropic)
+        }
     }
 }
 async fn prepare(
     app: App,
     request: HttpRequest,
-    id: String,
+    log: Arc<RequestLog>,
     started: tokio::time::Instant,
 ) -> Result<Response> {
     if request.method() != axum::http::Method::POST {
@@ -151,6 +167,7 @@ async fn prepare(
         },
         raw,
     )?;
+    let model = req.model.clone();
     if protocol == "count" {
         let mut counted = json!({});
         for k in ["messages", "tools", "response_format"] {
@@ -171,6 +188,7 @@ async fn prepare(
         }
         let count = (serde_json::to_vec(&counted)?.len() as u64).div_ceil(3)
             + 8 * req.body["messages"].as_array().unwrap().len() as u64;
+        log.count(count.max(1));
         return Ok((
             [("X-CodeAgent-Token-Count", "estimated-text-utf8-v1")],
             Json(json!({"input_tokens":count.max(1)})),
@@ -221,6 +239,7 @@ async fn prepare(
         if seen.len() != expected {
             return Err(Error::upstream("Unexpected number of choices"));
         }
+        log.complete(&model);
         return Ok(Json(value).into_response());
     }
     let chunks = stream::chunks(upstream, protocol == "chat");
@@ -238,7 +257,9 @@ async fn prepare(
             {
                 chat.chunk(chunk?)?;
             }
-            return Ok(Json(chat.finish()?).into_response());
+            let result = chat.finish()?;
+            log.complete(&model);
+            return Ok(Json(result).into_response());
         }
         let first = tokio::time::timeout_at(deadline, chunks.next())
             .await
@@ -246,7 +267,7 @@ async fn prepare(
             .ok_or_else(|| Error::upstream("Empty upstream stream"))??;
         let first = chat.chunk(first)?;
         let body = async_stream::stream! {let _permit=permit;for event in first{yield Ok::<_,Infallible>(encode((None,event)));}
-        loop{tokio::select!{next=chunks.next()=>{match next{Some(Ok(c))=>match chat.chunk(c){Ok(events)=>{for e in events{yield Ok(encode((None,e)));}},Err(e)=>{yield Ok(encode((None,e.body(false))));break}},Some(Err(e))=>{yield Ok(encode((None,e.body(false))));break},None=>{match chat.finish(){Ok(_)=>{yield Ok(Bytes::from_static(b"data: [DONE]\n\n"));tracing::info!(request_id=%id,"完成");},Err(e)=>yield Ok(encode((None,e.body(false))))}break}}},_=tokio::time::sleep_until(deadline)=>{yield Ok(encode((None,Error::new(504,"request_timeout","Request timed out").body(false))));break},_=tokio::time::sleep(Duration::from_secs(15))=>yield Ok(Bytes::from_static(b": keep-alive\n\n"))}}};
+        loop{tokio::select!{next=chunks.next()=>{match next{Some(Ok(c))=>match chat.chunk(c){Ok(events)=>{for e in events{yield Ok(encode((None,e)));}},Err(e)=>{log.error(&e);yield Ok(encode((None,e.body(false))));break}},Some(Err(e))=>{log.error(&e);yield Ok(encode((None,e.body(false))));break},None=>{match chat.finish(){Ok(_)=>{log.complete(&model);yield Ok(Bytes::from_static(b"data: [DONE]\n\n"));},Err(e)=>{log.error(&e);yield Ok(encode((None,e.body(false))));}}break}}},_=tokio::time::sleep_until(deadline)=>{let e = Error::new(504,"request_timeout","Request timed out");log.error(&e);yield Ok(encode((None,e.body(false))));break},_=tokio::time::sleep(Duration::from_secs(15))=>yield Ok(Bytes::from_static(b": keep-alive\n\n"))}}};
         return Ok(sse(Body::from_stream(body)));
     }
     let streaming = req.stream;
@@ -260,10 +281,11 @@ async fn prepare(
             output.chunk(chunk?)?;
         }
         output.finish()?;
+        log.complete(&model);
         return Ok(Json(output.result.unwrap()).into_response());
     }
     let body = async_stream::stream! {let _permit=permit;for e in start{yield Ok::<_,Infallible>(encode(e));}
-    loop{tokio::select!{next=chunks.next()=>match next{Some(Ok(c))=>match output.chunk(c){Ok(events)=>{for e in events{yield Ok(encode(e));}},Err(e)=>{tracing::error!(request_id=%id,error=%e,"流式响应失败");yield Ok(encode(output.failed(&e)));break}},Some(Err(e))=>{tracing::error!(request_id=%id,error=%e,"流式响应失败");yield Ok(encode(output.failed(&e)));break},None=>{match output.finish(){Ok(events)=>{for e in events{yield Ok(encode(e));}tracing::info!(request_id=%id,"完成");},Err(e)=>{tracing::error!(request_id=%id,error=%e,"流式响应失败");yield Ok(encode(output.failed(&e)));}}break}},_=tokio::time::sleep_until(deadline)=>{yield Ok(encode(output.failed(&Error::new(504,"request_timeout","Request timed out"))));break},_=tokio::time::sleep(Duration::from_secs(15))=>yield Ok(Bytes::from_static(b": keep-alive\n\n"))}}
+    loop{tokio::select!{next=chunks.next()=>match next{Some(Ok(c))=>match output.chunk(c){Ok(events)=>{for e in events{yield Ok(encode(e));}},Err(e)=>{log.error(&e);yield Ok(encode(output.failed(&e)));break}},Some(Err(e))=>{log.error(&e);yield Ok(encode(output.failed(&e)));break},None=>{match output.finish(){Ok(events)=>{log.complete(&model);for e in events{yield Ok(encode(e));}},Err(e)=>{log.error(&e);yield Ok(encode(output.failed(&e)));}}break}},_=tokio::time::sleep_until(deadline)=>{let e = Error::new(504,"request_timeout","Request timed out");log.error(&e);yield Ok(encode(output.failed(&e)));break},_=tokio::time::sleep(Duration::from_secs(15))=>yield Ok(Bytes::from_static(b": keep-alive\n\n"))}}
     };
     Ok(sse(Body::from_stream(body)))
 }

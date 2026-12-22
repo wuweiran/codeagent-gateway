@@ -147,3 +147,37 @@ fn malformed_options_and_upstream_tools_are_rejected() {
         );
     }
 }
+
+#[test]
+fn nullable_reasoning_content_replays_summary() {
+    use codeagent_gateway::protocol;
+    for item in [
+        json!({"type":"reasoning","content":null,"summary":[{"type":"summary_text","text":"保留思考"}]}),
+        json!({"type":"reasoning","content":[],"summary":[{"type":"summary_text","text":"保留思考"}]}),
+        json!({"type":"reasoning","summary":[{"type":"summary_text","text":"保留思考"}]}),
+        json!({"type":"reasoning","content":[{"type":"reasoning_text","text":"保留思考"}],"summary":[]}),
+    ] {
+        let req = protocol::parse(
+            "responses",
+            json!({"model":"m","input":[item,{"role":"user","content":"继续"}]}),
+        )
+        .unwrap();
+        assert_eq!(req.body["messages"][0]["reasoning_content"], "保留思考");
+    }
+    for item in [
+        json!({"type":"reasoning","content":null,"summary":null}),
+        json!({"type":"reasoning"}),
+    ] {
+        let req = protocol::parse(
+            "responses",
+            json!({"model":"m","input":[item,{"role":"user","content":"继续"}]}),
+        )
+        .unwrap();
+        assert_eq!(req.body["messages"].as_array().unwrap().len(), 1);
+    }
+    let req = protocol::parse(
+        "responses",
+        json!({"model":"m","input":[{"type":"reasoning","content":"invalid"},{"role":"user","content":"继续"}]}),
+    );
+    assert_eq!(req.err().unwrap().status, 400);
+}

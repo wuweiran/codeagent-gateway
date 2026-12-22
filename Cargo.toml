@@ -1,6 +1,6 @@
 [package]
 name = "codeagent-gateway"
-version = "0.2.0-rc.1"
+version = "0.2.0-rc.2"
 edition = "2024"
 description = "Local CodeAgent protocol gateway"
 
@@ -22,9 +22,10 @@ rpassword = "7"
 scraper = "0.24"
 httpdate = "1"
 sha2 = "0.10"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_System_Memory"] }
+windows-sys = { version = "0.61", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_System_Memory", "Win32_System_Console"] }
 
 [profile.release]
 lto = true

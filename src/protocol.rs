@@ -797,7 +797,8 @@ pub fn parse(protocol: &str, mut raw: Value) -> Result<Request> {
                 } else {
                     let blocks = item
                         .get("content")
-                        .or(item.get("summary"))
+                        .filter(|v| !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty()))
+                        .or_else(|| item.get("summary").filter(|v| !v.is_null()))
                         .cloned()
                         .unwrap_or(json!([]));
                     let mut s = String::new();
