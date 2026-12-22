@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import shutil
 import ssl
 import subprocess
 import tempfile
@@ -71,8 +72,16 @@ def setup(cls, handler, chat=False):
     save_session(root / 'session.json', dict(account='fixture', access_token='fixture', refresh_token='refresh-fixture',
         expires=1 if getattr(cls, 'start_expired', False) else 9999999999))
     cls.rust_log = open(root / 'gateway.log', 'w+', encoding='utf-8')
-    cls.process = subprocess.Popen([os.environ['CODEAGENT_GATEWAY_BIN'], '--config', str(root / 'gateway.json'), 'serve'],
-                                  stdout=cls.rust_log, stderr=subprocess.STDOUT)
+    args = [os.environ['CODEAGENT_GATEWAY_BIN'], '--config', str(root / 'gateway.json'), 'serve']
+    cwd = None
+    if getattr(cls, 'bare_executable', False):
+        exe = root / ('gateway.exe' if os.name == 'nt' else 'gateway')
+        shutil.copy2(os.environ['CODEAGENT_GATEWAY_BIN'], exe)
+        args = [str(exe)]
+        # On Windows, launch from another folder to exercise exe-adjacent config.
+        cwd = root / 'launch' if os.name == 'nt' else root
+        cwd.mkdir(exist_ok=True)
+    cls.process = subprocess.Popen(args, cwd=cwd, stdout=cls.rust_log, stderr=subprocess.STDOUT)
     for _ in range(100):
         if cls.process.poll() is not None:
             cls.rust_log.seek(0)

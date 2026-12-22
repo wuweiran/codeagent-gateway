@@ -6,7 +6,9 @@
 
 ## 安装与启动
 
-从 GitHub Releases 下载对应版本的 Windows x64 ZIP，解压后在 PowerShell 中运行：
+从 GitHub Releases 下载对应版本的 Windows x64 ZIP，解压后双击 `codeagent-gateway.exe` 即可启动。无参数运行默认执行 `start`；Windows 下使用 exe 同目录的配置和登录缓存，启动失败时按回车关闭窗口。
+
+也可以在 PowerShell 中运行：
 
 ```powershell
 .\codeagent-gateway.exe start
@@ -52,15 +54,19 @@ cargo build --locked --release
 
 ### Claude Code
 
-在启动客户端的 PowerShell 中设置：
+编辑用户级配置 `~/.claude/settings.json`（Windows：`%USERPROFILE%\.claude\settings.json`），将下面内容合并到已有配置中：
 
-```powershell
-$env:ANTHROPIC_BASE_URL = "http://127.0.0.1:8787"
-$env:ANTHROPIC_AUTH_TOKEN = "local"
-$env:ANTHROPIC_MODEL = "<模型 ID>"
+```json
+{
+  "env": {
+    "ANTHROPIC_BASE_URL": "http://127.0.0.1:8787",
+    "ANTHROPIC_AUTH_TOKEN": "local",
+    "ANTHROPIC_MODEL": "<模型 ID>"
+  }
+}
 ```
 
-将 `<模型 ID>` 替换为启动日志或 `models` 命令列出的值。VS Code 扩展需要通过其环境配置传入这些变量，或从已设置变量的终端重新启动 VS Code。
+将 `<模型 ID>` 替换为启动日志或 `models` 命令列出的值。保留已有设置和 `env` 中的其他键，保存后重启 Claude Code；使用 VS Code 扩展时重新加载扩展窗口。只对某个项目生效时，可写入项目的 `.claude/settings.local.json`。
 
 ### Codex
 
@@ -94,7 +100,7 @@ supports_websockets = false
 
 ## 配置
 
-配置文件默认位于当前目录的 `gateway.json`。
+显式运行 `start` 等子命令时，配置文件默认位于当前目录的 `gateway.json`；Windows 无参数启动时使用 exe 同目录的 `gateway.json`。通过 `--config` 可指定其他路径。
 
 | 字段 | 默认值 | 含义 |
 | --- | --- | --- |

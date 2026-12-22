@@ -8,6 +8,7 @@ import test_chat as fixtures
 
 @unittest.skipUnless(os.environ.get('CODEAGENT_GATEWAY_BIN'), 'Requires Rust executable')
 class RustBackendTests(unittest.TestCase):
+    bare_executable = True  # Exercise no-argument startup, including Windows config location.
     start_expired = True
     catalog_rows = [{'id': 'real', 'context': 100000, 'input': 90000, 'output': 10000,
                      'modalities': {'input': ['text', 'image'], 'output': ['text']},

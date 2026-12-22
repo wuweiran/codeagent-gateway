@@ -18,7 +18,7 @@ struct Cli {
     #[arg(long, global = true)]
     debug: bool,
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 #[derive(Subcommand)]
 enum Command {
@@ -74,7 +74,8 @@ async fn login(b: &Backend, account: Option<&str>) -> Result<()> {
     Ok(())
 }
 async fn run(cli: Cli) -> Result<()> {
-    if let Command::Init { region } = &cli.command {
+    let command = cli.command.unwrap_or(Command::Start { account: None });
+    if let Command::Init { region } = &command {
         initialize(&cli.config, region)?;
         console::status(
             "已创建",
@@ -83,14 +84,14 @@ async fn run(cli: Cli) -> Result<()> {
         );
         return Ok(());
     }
-    if matches!(cli.command, Command::Start { .. }) && !cli.config.exists() {
+    if matches!(command, Command::Start { .. }) && !cli.config.exists() {
         initialize(&cli.config, "auto")?;
         console::status("已创建", &cli.config.display().to_string(), "36");
     }
     let config: Value = serde_json::from_slice(&std::fs::read(&cli.config)?)?;
     let dir = cli.config.canonicalize()?.parent().unwrap().to_path_buf();
     let b = Arc::new(Backend::new(config.clone(), &dir)?);
-    match &cli.command {
+    match &command {
         Command::Login { account } => {
             login(&b, account.as_deref()).await?;
             println!(
@@ -121,7 +122,7 @@ async fn run(cli: Cli) -> Result<()> {
         Ok(m) => m,
         Err(e) => {
             if e.status == 401 {
-                if let Command::Start { account } = &cli.command {
+                if let Command::Start { account } = &command {
                     login(&b, account.as_deref()).await?;
                     b.models(true).await?
                 } else {
@@ -156,9 +157,53 @@ async fn run(cli: Cli) -> Result<()> {
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
+    #[cfg(windows)]
+    let double_click = std::env::args_os().len() == 1;
+    #[cfg(windows)]
+    let cli = if double_click {
+        // Explorer's working directory is not a reliable configuration location.
+        let mut cli = cli;
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            cli.config = dir.join("gateway.json");
+        }
+        cli
+    } else {
+        cli
+    };
     console::configure_logging(cli.debug);
     if let Err(e) = run(cli).await {
         console::status("错误", &console::error_text(&e), "31");
+        #[cfg(windows)]
+        if double_click {
+            eprint!("按回车关闭窗口……");
+            let _ = io::stderr().flush();
+            let _ = io::stdin().read_line(&mut String::new());
+        }
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn optional_command_preserves_explicit_commands_and_flags() {
+        assert!(Cli::try_parse_from(["gateway"]).unwrap().command.is_none());
+        let cli = Cli::try_parse_from(["gateway", "--config", "custom.json", "--debug"]).unwrap();
+        assert!(cli.command.is_none());
+        assert!(cli.debug);
+        assert_eq!(cli.config, PathBuf::from("custom.json"));
+        assert!(matches!(
+            Cli::try_parse_from(["gateway", "start"]).unwrap().command,
+            Some(Command::Start { .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["gateway", "models"]).unwrap().command,
+            Some(Command::Models)
+        ));
+        assert!(Cli::try_parse_from(["gateway", "unknown"]).is_err());
     }
 }
