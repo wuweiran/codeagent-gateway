@@ -466,6 +466,18 @@ pub fn parse(protocol: &str, mut raw: Value) -> Result<Request> {
         }
     }
     effort(&reasoning["effort"])?;
+    for (key, allowed) in [
+        ("summary", &["auto", "concise", "detailed"][..]),
+        ("context", &["auto", "current_turn", "all_turns"][..]),
+    ] {
+        require(
+            reasoning[key].is_null()
+                || reasoning[key]
+                    .as_str()
+                    .is_some_and(|v| allowed.contains(&v)),
+            format!("Invalid reasoning.{key}"),
+        )?;
+    }
     if let Some(e) = reasoning["effort"].as_str() {
         req.body["reasoning_effort"] = e.into();
         req.body["enable_thinking"] = (e != "none").into();
@@ -474,14 +486,38 @@ pub fn parse(protocol: &str, mut raw: Value) -> Result<Request> {
         raw["truncation"].is_null() || raw["truncation"] == "disabled",
         "Automatic history truncation unavailable",
     )?;
-    let fmt = &raw["text"]["format"];
+    let text_options = &raw["text"];
+    require(
+        text_options.is_null()
+            || text_options.as_object().is_some_and(|o| {
+                o.keys()
+                    .all(|k| matches!(k.as_str(), "format" | "verbosity"))
+            }),
+        "Invalid text options",
+    )?;
+    require(
+        text_options["verbosity"].is_null()
+            || matches!(
+                text_options["verbosity"].as_str(),
+                Some("low" | "medium" | "high")
+            ),
+        "Invalid text.verbosity",
+    )?;
+    let fmt = &text_options["format"];
     if !fmt.is_null() {
         match fmt["type"].as_str() {
             Some("text") => {}
             Some("json_object") => req.body["response_format"] = json!({"type":"json_object"}),
             Some("json_schema") => {
                 require(fmt["schema"].is_object(), "JSON schema requires object")?;
-                string(fmt, "name")?;
+                require(
+                    !string(fmt, "name")?.is_empty(),
+                    "JSON schema requires name",
+                )?;
+                require(
+                    fmt["strict"].is_null() || fmt["strict"].is_boolean(),
+                    "strict must be boolean",
+                )?;
                 let mut schema = fmt.clone();
                 schema.as_object_mut().unwrap().remove("type");
                 req.body["response_format"] = json!({"type":"json_schema","json_schema":schema});
@@ -941,6 +977,17 @@ fn messages(raw: &Value, req: &mut Request) -> Result<()> {
         req.body["stop"] = s.clone();
     }
     let cfg = &raw["output_config"];
+    require(
+        cfg.is_null()
+            || cfg
+                .as_object()
+                .is_some_and(|o| o.keys().all(|k| matches!(k.as_str(), "effort" | "format"))),
+        "Invalid output_config",
+    )?;
+    require(
+        cfg["effort"].is_null() || cfg["effort"].is_string(),
+        "Invalid output_config.effort",
+    )?;
     if let Some(e) = cfg["effort"].as_str() {
         require(
             matches!(e, "low" | "medium" | "high" | "xhigh" | "max"),

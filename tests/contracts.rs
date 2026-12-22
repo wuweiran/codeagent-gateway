@@ -108,3 +108,42 @@ fn image_budget_and_session_storage() {
     assert_eq!(storage::load(&path).unwrap(), json!({"new":"value"}));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn malformed_options_and_upstream_tools_are_rejected() {
+    use codeagent_gateway::{output::Output, protocol};
+    for options in [
+        json!({"reasoning":{"summary":"invalid"}}),
+        json!({"reasoning":{"context":true}}),
+        json!({"text":{"verbosity":99}}),
+        json!({"text":{"unknown":true}}),
+        json!({"text":{"format":{"type":"json_schema","name":"", "schema":{}}}}),
+        json!({"text":{"format":{"type":"json_schema","name":"s", "schema":{},"strict":1}}}),
+    ] {
+        let mut request = json!({"model":"m","input":"hello"});
+        request
+            .as_object_mut()
+            .unwrap()
+            .extend(options.as_object().unwrap().clone());
+        assert_eq!(
+            protocol::parse("responses", request).err().unwrap().status,
+            400
+        );
+    }
+    for call in [
+        json!({"index":-1,"function":{"arguments":"{}"}}),
+        json!({"index":0,"function":{"arguments":{}}}),
+        json!({"index":0,"id":42}),
+    ] {
+        let req = protocol::parse("responses", json!({"model":"m","input":"hello"})).unwrap();
+        let mut output = Output::new(req);
+        assert_eq!(
+            output
+                .chunk(json!({"choices":[{"delta":{"tool_calls":[call]}}]}))
+                .err()
+                .unwrap()
+                .status,
+            502
+        );
+    }
+}

@@ -434,6 +434,16 @@ impl Output {
             }
             if let Some(calls) = d["tool_calls"].as_array() {
                 for (position, c) in calls.iter().enumerate() {
+                    if !c.is_object()
+                        || (!c["index"].is_null() && c["index"].as_u64().is_none())
+                        || (!c["id"].is_null() && !c["id"].is_string())
+                        || (!c["function"].is_null() && !c["function"].is_object())
+                        || (!c["function"]["name"].is_null() && !c["function"]["name"].is_string())
+                        || (!c["function"]["arguments"].is_null()
+                            && !c["function"]["arguments"].is_string())
+                    {
+                        return Err(bad("Invalid streamed tool call fields"));
+                    }
                     let index = c["index"].as_u64().unwrap_or(position as u64) as usize;
                     if index >= 1024 {
                         return Err(bad("Invalid tool call index"));
@@ -483,6 +493,11 @@ impl Output {
             .ok_or_else(|| bad("Missing upstream finish reason"))?;
         if !["stop", "length", "content_filter", "tool_calls"].contains(&reason.as_str()) {
             return Err(bad("Unsupported upstream finish reason"));
+        }
+        if self.req.protocol == "messages" && reason == "content_filter" {
+            return Err(bad(
+                "Unsupported upstream finish reason for Messages: content_filter",
+            ));
         }
         let incomplete = matches!(reason.as_str(), "length" | "content_filter");
         if incomplete && self.calls.values().any(|c| c.index.is_some()) {
