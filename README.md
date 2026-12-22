@@ -2,26 +2,29 @@
 
 面向华为内部 CodeAgent 模型服务的轻量 API 网关，提供 OpenAI Chat Completions、Responses 和 Anthropic Messages 接口。内置 W3 登录、模型目录查询和协议转换，工具执行、文件访问与任务循环由客户端负责。
 
-需要 Python 3.11+ 和可访问 CodeAgent 服务的网络环境。运行时只使用 Python 标准库。
+运行需要可访问 CodeAgent 服务的公司网络环境。Windows 发行包包含独立 exe，无需安装 Python 或 Rust。
 
 ## 安装与启动
 
-下载仓库，进入源码目录，在 PowerShell 中运行：
+从 GitHub Releases 下载对应版本的 Windows x64 ZIP，解压后双击 `codeagent-gateway.exe` 即可启动。无参数运行默认执行 `start`；Windows 下使用 exe 同目录的配置和登录缓存，启动失败时按回车关闭窗口。
+
+也可以在 PowerShell 中运行：
 
 ```powershell
-python -m codeagent_gateway start
+.\codeagent-gateway.exe start
 ```
 
 `start` 自动创建缺失的 `gateway.json`，复用或刷新登录会话，获取模型目录，然后监听 `127.0.0.1:8787`。首次登录输入 W3 账号；密码隐藏输入，留空则打开浏览器登录，遇到 MFA 也转到浏览器。密码不保存。
 
 启动后，终端显示可用模型的真实 ID、token 上限和客户端地址。保持终端运行，按 Ctrl+C 停止。
 
-也可以安装后使用命令行入口：
+从源码构建需要 Rust 工具链：
 
-```powershell
-python -m pip install .
-codeagent-gateway start
+```sh
+cargo build --locked --release
 ```
+
+产物位于 `target/release/`。Linux 构建需要系统 OpenSSL 开发库；Windows 使用系统 TLS，并静态链接 C 运行库。原有 `gateway.json` 和登录缓存格式保持兼容，可将 exe 放在原配置目录运行。
 
 常用命令：
 
@@ -36,7 +39,7 @@ codeagent-gateway start
 指定配置文件时，将全局参数放在子命令之前：
 
 ```powershell
-python -m codeagent_gateway --config C:\path\gateway.json start
+.\codeagent-gateway.exe --config C:\path\gateway.json start
 ```
 
 ## 客户端配置
@@ -51,15 +54,19 @@ python -m codeagent_gateway --config C:\path\gateway.json start
 
 ### Claude Code
 
-在启动客户端的 PowerShell 中设置：
+编辑用户级配置 `~/.claude/settings.json`（Windows：`%USERPROFILE%\.claude\settings.json`），将下面内容合并到已有配置中：
 
-```powershell
-$env:ANTHROPIC_BASE_URL = "http://127.0.0.1:8787"
-$env:ANTHROPIC_AUTH_TOKEN = "local"
-$env:ANTHROPIC_MODEL = "<模型 ID>"
+```json
+{
+  "env": {
+    "ANTHROPIC_BASE_URL": "http://127.0.0.1:8787",
+    "ANTHROPIC_AUTH_TOKEN": "local",
+    "ANTHROPIC_MODEL": "<模型 ID>"
+  }
+}
 ```
 
-将 `<模型 ID>` 替换为启动日志或 `models` 命令列出的值。VS Code 扩展需要通过其环境配置传入这些变量，或从已设置变量的终端重新启动 VS Code。
+将 `<模型 ID>` 替换为启动日志或 `models` 命令列出的值。保留已有设置和 `env` 中的其他键，保存后重启 Claude Code；使用 VS Code 扩展时重新加载扩展窗口。只对某个项目生效时，可写入项目的 `.claude/settings.local.json`。
 
 ### Codex
 
@@ -93,7 +100,7 @@ supports_websockets = false
 
 ## 配置
 
-配置文件默认位于当前目录的 `gateway.json`。
+显式运行 `start` 等子命令时，配置文件默认位于当前目录的 `gateway.json`；Windows 无参数启动时使用 exe 同目录的 `gateway.json`。通过 `--config` 可指定其他路径。
 
 | 字段 | 默认值 | 含义 |
 | --- | --- | --- |
@@ -178,7 +185,7 @@ Chat Completions 使用独立透传通道；Messages 和 Responses 将请求转�
 ## 排障
 
 ```powershell
-python -m codeagent_gateway start --debug
+.\codeagent-gateway.exe start --debug
 ```
 
 正常日志显示请求、耗时和错误；调试模式补充连接阶段与模型路由。推理 HTTP 错误打印上游原始正文，最多 64 KiB，终端控制字符转义显示，不写 dump 文件。网关不主动打印请求正文或认证头，但上游错误正文可能包含其回显的请求内容。
@@ -194,14 +201,25 @@ python -m codeagent_gateway start --debug
 | HTTP 401/403 | 检查登录状态和模型权限，必要时运行 `login` |
 | 超时 | 区分网络操作超时与请求总时限，再检查网络、代理和上游状态 |
 
-## 测试
+## 构建、测试与发布
 
-```powershell
-python -m unittest discover -s tests -v
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --all-targets
+cargo build --locked --release
 ```
 
-测试使用本机模拟上游，无需连接公司服务。安装 `tests/requirements-sdk.txt` 后还会运行官方 OpenAI Python SDK 兼容测试。CI 覆盖 Windows / Linux 和 Python 3.11 / 3.13。
+Rust 合约测试使用 Python 版本的固定请求和 SSE 事件样例。`tests/reference/` 是冻结的 Python 测试参考实现，仅供回归验证，不参与编译或发行。HTTP 测试使用本机 TLS 模拟上游，无需连接公司服务；通过 `CODEAGENT_GATEWAY_BIN` 指定 Rust 可执行文件后运行 `python -m unittest discover -s tests -v`。测试夹具中的证书与私钥只用于本机模拟服务。
+
+普通分支提交和 PR 运行 Windows / Linux 构建与测试，保留 14 天测试用可执行文件（Actions → 对应运行 → Artifacts），不创建 Release。正式发布按需执行：
+
+1. 修改 `Cargo.toml` 的版本号，并更新、提交 `Cargo.lock`。
+2. 在验证通过的提交上创建对应 tag，例如 `v0.2.0`，再推送该 tag。
+3. 发布工作流检查 tag 与程序版本一致，运行测试、构建 Windows x64 / Linux x64 ZIP，上传到同名 GitHub Release，并附 SHA-256 校验文件。
+
+同一版本号只发布一次；后续修复使用新版本号。`codeagent-gateway --version` 显示程序版本。
 
 ## 第三方许可
 
-Codex 模型目录附带的基础指令改编自固定版本的 Codex 源码，来源及修改说明见 [CODEX_NOTICE](codeagent_gateway/assets/CODEX_NOTICE)，许可见 [CODEX_LICENSE](codeagent_gateway/assets/CODEX_LICENSE)。
+Codex 模型目录附带的基础指令改编自固定版本的 Codex 源码，来源及修改说明见 [CODEX_NOTICE](assets/CODEX_NOTICE)，许可见 [CODEX_LICENSE](assets/CODEX_LICENSE)。

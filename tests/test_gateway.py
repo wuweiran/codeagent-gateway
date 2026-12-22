@@ -1,3 +1,7 @@
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent / "reference"))
+import os
 import io
 import json
 from pathlib import Path
@@ -75,6 +79,9 @@ class Upstream(BaseHTTPRequestHandler):
 class GatewayTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        if os.environ.get('CODEAGENT_GATEWAY_BIN'):
+            from rust_http import setup
+            return setup(cls, Upstream, chat=False)
         cls.temp = tempfile.TemporaryDirectory()
         cls.upstream = ThreadingHTTPServer(('127.0.0.1', 0), Upstream)
         cls.upstream.calls = []
@@ -100,6 +107,9 @@ class GatewayTests(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        if os.environ.get('CODEAGENT_GATEWAY_BIN'):
+            from rust_http import teardown
+            return teardown(cls)
         for server, thread in ((cls.gateway, cls.thread), (cls.upstream, cls.upthread)):
             server.shutdown()
             server.server_close()
@@ -245,7 +255,7 @@ class GatewayTests(unittest.TestCase):
                 body['max_output_tokens'] = limit
             _, raw = self.call('/v1/responses', body)
             failed = next(json.loads(line[6:]) for line in raw.splitlines()
-                          if line.startswith('data: ') and '"type": "response.failed"' in line)
+                          if line.startswith('data: ') and json.loads(line[6:]).get("type") == "response.failed")
             message = failed['response']['error']['message']
             details = json.loads(message.split('; ', 2)[2])
             self.assertEqual(details['finish_reason'], reason)
@@ -278,6 +288,8 @@ class GatewayTests(unittest.TestCase):
         self.assertFalse(self.upstream.calls)
 
     def test_concurrency_rejection(self):
+        if os.environ.get("CODEAGENT_GATEWAY_BIN"):
+            self.skipTest("Python server constructor unit test; Rust semaphore tested separately")
         server = make_server(self.backend, KEY, port=0, max_concurrent=0)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()

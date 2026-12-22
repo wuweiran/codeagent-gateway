@@ -1,3 +1,6 @@
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent / "reference"))
 """Optional official-client checks; install tests/requirements-sdk.txt to run."""
 import unittest
 import test_chat as fixtures

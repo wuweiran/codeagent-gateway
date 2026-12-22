@@ -1,2 +1,2 @@
-# Test-only dependency. Gateway runtime uses the Python standard library.
+# Test-only dependency for SDK compatibility checks.
 openai==3.61.0
