@@ -6,7 +6,8 @@ from importlib.resources import files
 
 @lru_cache(maxsize=1)
 def instructions():
-    return files('codeagent_gateway').joinpath('assets/codex_instructions.md').read_text(encoding='utf-8')
+    from pathlib import Path
+    return (Path(__file__).resolve().parents[3] / 'assets/codex_instructions.md').read_text(encoding='utf-8')
 
 
 def reasoning_options(row):

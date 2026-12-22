@@ -1,3 +1,7 @@
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent / "reference"))
+import os
 import copy
 import io
 import json
@@ -59,6 +63,9 @@ class Upstream(BaseHTTPRequestHandler):
 class ChatHTTPTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        if os.environ.get('CODEAGENT_GATEWAY_BIN'):
+            from rust_http import setup
+            return setup(cls, Upstream, chat=True)
         cls.temp = tempfile.TemporaryDirectory()
         cls.up = ThreadingHTTPServer(('127.0.0.1', 0), Upstream)
         cls.backend = Backend({'region': 'yellow'}, Path(cls.temp.name))
@@ -77,6 +84,9 @@ class ChatHTTPTests(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        if os.environ.get('CODEAGENT_GATEWAY_BIN'):
+            from rust_http import teardown
+            return teardown(cls)
         for server in (cls.gateway, cls.up):
             server.shutdown()
             server.server_close()
@@ -260,6 +270,47 @@ class ChatHTTPTests(unittest.TestCase):
                 self.assertFalse(gate.is_set())
             finally:
                 gate.set()
+
+    @unittest.skipUnless(os.environ.get('CODEAGENT_GATEWAY_BIN'), 'Rust connection lifecycle test')
+    def test_concurrency_slots_release_on_disconnect(self):
+        self.up.content_type = 'text/event-stream'
+        self.up.payload = [event({'content': 'hello'}), event({}, 'stop')]
+        gate = self.up.gate = threading.Event()
+        streams = []
+        def open_stream():
+            request = urllib.request.Request(
+                f'http://127.0.0.1:{self.gateway.server_port}/v1/chat/completions',
+                data=json.dumps({'model': 'real', 'messages': [{'role': 'user', 'content': 'hi'}], 'stream': True}).encode(),
+                headers={'Authorization': 'Bearer ' + KEY})
+            return self.client.open(request, timeout=3)
+        try:
+            for _ in range(3):
+                response = open_stream()
+                self.assertIn(b'hello', response.readline())
+                streams.append(response)
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                open_stream()
+            with caught.exception as error:
+                self.assertEqual(error.code, 429)
+            streams.pop().close()
+            import time
+            deadline = time.monotonic() + 2
+            while True:
+                try:
+                    response = open_stream()
+                    streams.append(response)
+                    self.assertIn(b'hello', response.readline())
+                    break
+                except urllib.error.HTTPError as error:
+                    error.close()
+                    if error.code != 429 or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(.02)
+            self.assertFalse(gate.is_set())
+        finally:
+            for response in streams:
+                response.close()
+            gate.set()
 
     def test_http_429_status_and_retry_after(self):
         self.up.status = 429

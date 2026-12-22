@@ -1,0 +1,102 @@
+name: Versioned release
+on:
+  push:
+    tags: ['v[0-9]*']
+permissions:
+  contents: read
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: check
+        shell: python
+        run: |
+          import os, re, tomllib
+          version = tomllib.load(open('Cargo.toml', 'rb'))['package']['version']
+          assert re.fullmatch(r'\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?', version), 'Invalid release version'
+          assert os.environ['GITHUB_REF_NAME'] == 'v' + version, 'Tag must match Cargo.toml version'
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              f.write('version=' + version + '\n')
+  build:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            binary: codeagent-gateway.exe
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            binary: codeagent-gateway
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked --all-targets
+      - run: cargo build --locked --release --target ${{ matrix.target }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python -m pip install -r tests/requirements-sdk.txt
+      - name: Verify release executable against HTTP and SDK contracts
+        shell: python
+        env:
+          RELEASE_TARGET: ${{ matrix.target }}
+          RELEASE_BINARY: ${{ matrix.binary }}
+        run: |
+          import os, pathlib, subprocess, sys
+          exe = pathlib.Path('target') / os.environ['RELEASE_TARGET'] / 'release' / os.environ['RELEASE_BINARY']
+          env = dict(os.environ, CODEAGENT_GATEWAY_BIN=str(exe.resolve()))
+          subprocess.run([sys.executable, '-m', 'unittest', 'discover', '-s', 'tests', '-v'], env=env, check=True)
+      - shell: python
+        env:
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
+          RELEASE_TARGET: ${{ matrix.target }}
+          RELEASE_BINARY: ${{ matrix.binary }}
+        run: |
+          import hashlib, os, pathlib, subprocess, zipfile
+          version, target, binary = (os.environ[k] for k in ('RELEASE_VERSION','RELEASE_TARGET','RELEASE_BINARY'))
+          exe = pathlib.Path('target') / target / 'release' / binary
+          assert subprocess.check_output([str(exe), '--version'], text=True).strip() == 'codeagent-gateway ' + version
+          subprocess.run([str(exe), '--help'], check=True)
+          out = pathlib.Path('dist'); out.mkdir(exist_ok=True)
+          archive = out / f'codeagent-gateway-{version}-{target}.zip'
+          with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED) as z:
+              z.write(exe, binary)
+              z.write('README.md', 'README.md')
+              z.write('examples/gateway.example.json', 'gateway.example.json')
+              for name in ('CODEX_LICENSE', 'CODEX_NOTICE'):
+                  z.write('assets/' + name, name)
+          digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+          archive.with_suffix('.zip.sha256').write_text(f'{digest}  {archive.name}\n', encoding='utf-8')
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+  publish:
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          flags=()
+          if [[ "$RELEASE_TAG" == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$RELEASE_TAG" dist/* --verify-tag --generate-notes --title "$RELEASE_TAG" "${flags[@]}"
