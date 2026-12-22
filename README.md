@@ -70,31 +70,25 @@ cargo build --locked --release
 
 ### Codex
 
-`GET /codex/models` 提供 Codex 模型元数据，`input_modalities` 根据上游 `modalities.input` 声明生成，支持文本和图像；缺失或无效时按文本处理。`/v1/models` 不返回模态扩展字段。可以将目录保存为本地文件，供客户端读取：
-
-```powershell
-Invoke-WebRequest http://127.0.0.1:8787/codex/models -OutFile "$env:USERPROFILE\.codex\models.json"
-```
+`GET /codex/models` 提供 Codex 模型元数据，`input_modalities` 根据上游 `modalities.input` 声明生成，支持文本和图像；缺失或无效时按文本处理。`/v1/models` 不返回模态扩展字段。Codex 通过 `model_catalog_url` 直接读取网关提供的模型目录。
 
 在 `%USERPROFILE%\.codex\config.toml` 中配置：
 
 ```toml
 model = "<模型 ID>"
 model_provider = "codeagent"
-model_catalog_json = 'C:\Users\<用户名>\.codex\models.json'
 web_search = "disabled"
 
 [model_providers.codeagent]
 name = "CodeAgent Gateway"
 base_url = "http://127.0.0.1:8787/v1"
+model_catalog_url = "http://127.0.0.1:8787/codex/models"
 wire_api = "responses"
 requires_openai_auth = false
 supports_websockets = false
 ```
 
-替换模型 ID 和文件路径。顶层配置放在 `[model_providers.codeagent]` 等表之前；已有 provider 表时合并配置，避免重复定义。更新本地目录文件后重启客户端。
-
-支持远程模型发现的客户端版本，也可以在 provider 表内设置 `model_catalog_url = "http://127.0.0.1:8787/codex/models"`，并移除顶层 `model_catalog_json`。部分 Codex 桌面版本不会请求远程目录；模型列表为空时，使用上面的本地文件方式。
+将 `<模型 ID>` 替换为网关列出的真实模型 ID。`model_catalog_url` 放在 `[model_providers.codeagent]` 表内，顶层配置放在该表之前；已有 provider 表时合并配置，避免重复定义。先启动网关，再启动或重启 Codex。
 
 `web_search = "disabled"` 关闭需要服务端执行的原生搜索。客户端通过普通工具提供的浏览器、搜索或 Computer Use 能力走工具调用链路；截图理解仍要求模型支持图片输入。
 
@@ -196,7 +190,7 @@ Chat Completions 使用独立透传通道；Messages 和 Responses 将请求转�
 | --- | --- |
 | 客户端连接失败，网关没有收到请求 | 检查 base URL、端口和客户端代理；将 `127.0.0.1,localhost` 加入客户端的 `NO_PROXY` |
 | 未找到模型 | 用 `models` 查询真实 ID，检查客户端配置及会话选中的模型 |
-| Codex 模型列表为空 | 检查本地 `models.json` 路径及内容，重新保存目录并重启客户端 |
+| Codex 模型列表为空 | 确认网关已启动，检查 provider 内的 `model_catalog_url` 和 `/codex/models` 返回内容，再重启客户端 |
 | HTTP 400 | 查看上游原始错误中的参数名和原因 |
 | HTTP 401/403 | 检查登录状态和模型权限，必要时运行 `login` |
 | 超时 | 区分网络操作超时与请求总时限，再检查网络、代理和上游状态 |
