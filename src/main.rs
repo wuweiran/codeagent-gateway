@@ -1,20 +1,23 @@
 use clap::{Parser, Subcommand};
 use codeagent_gateway::{
     backend::Backend,
+    config::{self, Overrides},
     console,
     error::{Error, Result, require},
 };
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{
     io::{self, Write},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::Arc,
 };
 #[derive(Parser)]
 #[command(version, about = "CodeAgent 本地 API 网关")]
 struct Cli {
-    #[arg(long, default_value = "gateway.json", global = true)]
-    config: PathBuf,
+    #[arg(long, global = true, help = "可选配置文件（TOML 或旧版 JSON）")]
+    config: Option<PathBuf>,
+    #[command(flatten)]
+    overrides: Overrides,
     #[arg(long, global = true)]
     debug: bool,
     #[command(subcommand)]
@@ -22,41 +25,22 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
-    Init {
-        #[arg(long,default_value="auto",value_parser=["auto","yellow","green"])]
-        region: String,
-    },
+    /// 按需生成 TOML 配置，不覆盖已有文件
+    Init,
+    /// 启动网关（省略子命令时的默认行为）
     Start {
         #[arg(long)]
         account: Option<String>,
     },
+    /// 重新登录 W3 账号
     Login {
         #[arg(long)]
         account: Option<String>,
     },
+    /// 查询可用模型
     Models,
+    /// 使用已有登录会话启动服务
     Serve,
-}
-fn initialize(path: &Path, region: &str) -> Result<()> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(path)?;
-    file.write_all(
-        serde_json::to_string_pretty(
-            &json!({"region":region,"port":8787,"timeout":120,"max_concurrent":3}),
-        )?
-        .as_bytes(),
-    )?;
-    file.write_all(b"\n")?;
-    Ok(())
 }
 async fn login(b: &Backend, account: Option<&str>) -> Result<()> {
     let account = if let Some(a) = account {
@@ -73,24 +57,16 @@ async fn login(b: &Backend, account: Option<&str>) -> Result<()> {
     console::status("登录成功", "登录状态已保存在本机，不保存密码。", "32");
     Ok(())
 }
-async fn run(cli: Cli) -> Result<()> {
+async fn run(cli: Cli, base: PathBuf) -> Result<()> {
     let command = cli.command.unwrap_or(Command::Start { account: None });
-    if let Command::Init { region } = &command {
-        initialize(&cli.config, region)?;
-        console::status(
-            "已创建",
-            &format!("{}。下一步：codeagent-gateway start", cli.config.display()),
-            "36",
-        );
+    if matches!(command, Command::Init) {
+        let path = config::initialize(cli.config.as_deref(), &base, &cli.overrides)?;
+        console::status("已创建", &path.display().to_string(), "36");
         return Ok(());
     }
-    if matches!(command, Command::Start { .. }) && !cli.config.exists() {
-        initialize(&cli.config, "auto")?;
-        console::status("已创建", &cli.config.display().to_string(), "36");
-    }
-    let config: Value = serde_json::from_slice(&std::fs::read(&cli.config)?)?;
-    let dir = cli.config.canonicalize()?.parent().unwrap().to_path_buf();
-    let b = Arc::new(Backend::new(config.clone(), &dir)?);
+    let loaded = config::load(cli.config.as_deref(), &base, &cli.overrides)?;
+    let config = loaded.value;
+    let b = Arc::new(Backend::new(config.clone(), &loaded.state_dir)?);
     match &command {
         Command::Login { account } => {
             login(&b, account.as_deref()).await?;
@@ -159,21 +135,23 @@ async fn main() {
     let cli = Cli::parse();
     #[cfg(windows)]
     let double_click = std::env::args_os().len() == 1;
+    let base = std::env::current_dir();
     #[cfg(windows)]
-    let cli = if double_click {
-        // Explorer's working directory is not a reliable configuration location.
-        let mut cli = cli;
-        if let Ok(exe) = std::env::current_exe()
-            && let Some(dir) = exe.parent()
-        {
-            cli.config = dir.join("gateway.json");
-        }
-        cli
+    let base = if double_click {
+        std::env::current_exe().and_then(|exe| {
+            exe.parent()
+                .map(PathBuf::from)
+                .ok_or_else(|| io::Error::other("无法定位程序目录"))
+        })
     } else {
-        cli
+        base
     };
     console::configure_logging(cli.debug);
-    if let Err(e) = run(cli).await {
+    let result = match base {
+        Ok(base) => run(cli, base).await,
+        Err(e) => Err(Error::from(e)),
+    };
+    if let Err(e) = result {
         console::status("错误", &console::error_text(&e), "31");
         #[cfg(windows)]
         if double_click {
@@ -190,12 +168,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn flags_work_before_and_after_commands() {
+        let cli = Cli::try_parse_from([
+            "gateway",
+            "--port",
+            "9001",
+            "start",
+            "--region",
+            "green",
+            "--environment-proxy=false",
+            "--timeout",
+            "30",
+            "--request-timeout",
+            "300",
+            "--max-concurrent",
+            "4",
+            "--max-output-tokens",
+            "8192",
+            "--ca-file",
+            "ca.pem",
+        ])
+        .unwrap();
+        assert_eq!(cli.overrides.port, Some(9001));
+        assert_eq!(cli.overrides.region.as_deref(), Some("green"));
+        assert_eq!(cli.overrides.environment_proxy, Some(false));
+        assert_eq!(cli.overrides.timeout, Some(30.));
+        assert_eq!(cli.overrides.request_timeout, Some(300.));
+        assert_eq!(cli.overrides.max_concurrent, Some(4));
+        assert_eq!(cli.overrides.max_output_tokens, Some(8192));
+        assert_eq!(cli.overrides.ca_file, Some(PathBuf::from("ca.pem")));
+        assert_eq!(
+            Cli::try_parse_from(["gateway", "--environment-proxy"])
+                .unwrap()
+                .overrides
+                .environment_proxy,
+            Some(true)
+        );
+        assert!(Cli::try_parse_from(["gateway", "--port", "0"]).is_err());
+        assert!(Cli::try_parse_from(["gateway", "--max-concurrent", "0"]).is_err());
+        let init = Cli::try_parse_from(["gateway", "init", "--region", "green"]).unwrap();
+        assert!(matches!(init.command, Some(Command::Init)));
+        assert_eq!(init.overrides.region.as_deref(), Some("green"));
+    }
+
+    #[test]
     fn optional_command_preserves_explicit_commands_and_flags() {
         assert!(Cli::try_parse_from(["gateway"]).unwrap().command.is_none());
         let cli = Cli::try_parse_from(["gateway", "--config", "custom.json", "--debug"]).unwrap();
         assert!(cli.command.is_none());
         assert!(cli.debug);
-        assert_eq!(cli.config, PathBuf::from("custom.json"));
+        assert_eq!(cli.config, Some(PathBuf::from("custom.json")));
         assert!(matches!(
             Cli::try_parse_from(["gateway", "start"]).unwrap().command,
             Some(Command::Start { .. })

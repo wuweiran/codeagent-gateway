@@ -67,12 +67,21 @@ def setup(cls, handler, chat=False):
               'w3': {'api_base': base, 'auth_base': base, 'inference_base': base}}
     if not chat:
         config['models'] = {'public': 'actual'}
-    (root / 'gateway.json').write_text(json.dumps(config))
+    config_path = root / ('gateway.toml' if getattr(cls, 'toml_config', False) else 'gateway.json')
+    if config_path.suffix == '.toml':
+        lines = [f'{k} = {json.dumps(v)}' for k, v in config.items() if not isinstance(v, dict)]
+        for k, table in config.items():
+            if isinstance(table, dict):
+                lines.append(f'[{k}]')
+                lines.extend(f'{name} = {json.dumps(value)}' for name, value in table.items())
+        config_path.write_text('\n'.join(lines), encoding='utf-8')
+    else:
+        config_path.write_text(json.dumps(config), encoding='utf-8')
     from codeagent_gateway.w3 import save_session
     save_session(root / 'session.json', dict(account='fixture', access_token='fixture', refresh_token='refresh-fixture',
         expires=1 if getattr(cls, 'start_expired', False) else 9999999999))
     cls.rust_log = open(root / 'gateway.log', 'w+', encoding='utf-8')
-    args = [os.environ['CODEAGENT_GATEWAY_BIN'], '--config', str(root / 'gateway.json'), 'serve']
+    args = [os.environ['CODEAGENT_GATEWAY_BIN'], '--config', str(config_path), 'serve']
     cwd = None
     if getattr(cls, 'bare_executable', False):
         exe = root / ('gateway.exe' if os.name == 'nt' else 'gateway')

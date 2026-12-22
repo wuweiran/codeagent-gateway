@@ -40,7 +40,7 @@ jobs:
           path: |
             target/release/codeagent-gateway${{ runner.os == 'Windows' && '.exe' || '' }}
             README.md
-            examples/gateway.example.json
+            examples/gateway.example.toml
             assets/CODEX_LICENSE
             assets/CODEX_NOTICE
           if-no-files-found: error

@@ -1,0 +1,10 @@
+# 可选配置：删除此文件仍可使用内置默认值启动。
+region = "auto"
+port = 8787
+timeout = 120
+request_timeout = 600
+max_concurrent = 3
+environment_proxy = false
+
+# max_output_tokens = 32768
+# ca_file = 'C:\certs\company-ca.pem'

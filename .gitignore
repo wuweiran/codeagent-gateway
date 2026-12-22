@@ -5,6 +5,7 @@ __pycache__/
 build/
 dist/
 gateway.json
+gateway.toml
 .env
 session.json
 session.json.*.tmp

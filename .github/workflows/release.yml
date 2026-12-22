@@ -71,7 +71,7 @@ jobs:
           with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED) as z:
               z.write(exe, binary)
               z.write('README.md', 'README.md')
-              z.write('examples/gateway.example.json', 'gateway.example.json')
+              z.write('examples/gateway.example.toml', 'gateway.example.toml')
               for name in ('CODEX_LICENSE', 'CODEX_NOTICE'):
                   z.write('assets/' + name, name)
           digest = hashlib.sha256(archive.read_bytes()).hexdigest()

@@ -1,6 +1,0 @@
-{
-  "region": "auto",
-  "port": 8787,
-  "timeout": 120,
-  "max_concurrent": 3
-}

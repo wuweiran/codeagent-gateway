@@ -1,5 +1,6 @@
 pub mod backend;
 pub mod catalog;
+pub mod config;
 pub mod console;
 pub mod context;
 pub mod error;

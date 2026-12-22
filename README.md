@@ -14,7 +14,7 @@
 .\codeagent-gateway.exe start
 ```
 
-`start` 自动创建缺失的 `gateway.json`，复用或刷新登录会话，获取模型目录，然后监听 `127.0.0.1:8787`。首次登录输入 W3 账号；密码隐藏输入，留空则打开浏览器登录，遇到 MFA 也转到浏览器。密码不保存。
+`start` 无需配置文件即可运行：使用内置默认值，复用或刷新登录会话，获取模型目录，然后监听 `127.0.0.1:8787`。首次登录输入 W3 账号；密码隐藏输入，留空则打开浏览器登录，遇到 MFA 也转到浏览器。密码不保存。
 
 启动后，终端显示可用模型的真实 ID、token 上限和客户端地址。保持终端运行，按 Ctrl+C 停止。
 
@@ -24,22 +24,22 @@
 cargo build --locked --release
 ```
 
-产物位于 `target/release/`。Linux 构建需要系统 OpenSSL 开发库；Windows 使用系统 TLS，并静态链接 C 运行库。原有 `gateway.json` 和登录缓存格式保持兼容，可将 exe 放在原配置目录运行。
+产物位于 `target/release/`。Linux 构建需要系统 OpenSSL 开发库；Windows 使用系统 TLS，并静态链接 C 运行库。已有 `gateway.json` 和登录缓存仍可读取，可将 exe 放在原目录运行。
 
 常用命令：
 
 | 命令 | 用途 |
 | --- | --- |
 | `start` | 初始化、登录并启动服务 |
-| `init` | 创建配置文件，保留已有配置 |
+| `init` | 按需生成 `gateway.toml`，不覆盖已有配置 |
 | `login` | 重新登录 |
 | `models` | 查询并显示模型目录 |
 | `serve` | 使用已有配置和会话启动服务 |
 
-指定配置文件时，将全局参数放在子命令之前：
+需要自定义参数时，可以直接通过命令行覆盖：
 
 ```powershell
-.\codeagent-gateway.exe --config C:\path\gateway.json start
+.\codeagent-gateway.exe start --port 9000 --max-concurrent 4
 ```
 
 ## 客户端配置
@@ -94,20 +94,29 @@ supports_websockets = false
 
 ## 配置
 
-显式运行 `start` 等子命令时，配置文件默认位于当前目录的 `gateway.json`；Windows 无参数启动时使用 exe 同目录的 `gateway.json`。通过 `--config` 可指定其他路径。
+配置优先级为 **命令行 > 配置文件 > 内置默认值**。普通启动不会创建配置文件；需要持久化设置时，运行 `codeagent-gateway init` 生成可选的 `gateway.toml`，或参考 [配置示例](examples/gateway.example.toml)。
 
-| 字段 | 默认值 | 含义 |
-| --- | --- | --- |
-| `region` | `"auto"` | 优先使用账号区域，否则检测服务地址；可指定 `yellow` / `green` |
-| `port` | `8787` | 本地监听端口 |
-| `timeout` | `120` | 单次网络操作超时，单位秒 |
-| `request_timeout` | `600` | 整个推理请求的时限，包含流式输出，单位秒 |
-| `max_concurrent` | `3` | 同时处理的推理请求数，超限返回 429 |
-| `max_output_tokens` | 未设置 | 客户端未指定时使用的输出长度；Messages / Responses 再回退到模型目录上限，缺失时由上游决定 |
-| `environment_proxy` | `false` | 是否使用环境代理 |
-| `ca_file` | 未设置 | 自定义 CA 的 PEM 文件路径 |
+默认在当前目录查找 `gateway.toml`，没有时兼容读取 `gateway.json`；两者都存在时只读取 TOML。Windows 无参数启动（双击）在 exe 同目录查找。使用 `--config C:\path\gateway.toml` 可指定文件；显式指定的文件不存在或格式错误时会报错。
 
-网关仅监听本机回环地址，不校验本地客户端 key。会话存放在配置旁的 `session.json`：Windows 使用当前用户 DPAPI 保护，其他系统以 0600 权限保存。模型目录缓存为同目录的 `catalog-cache.json`。会话临近过期时自动刷新，刷新失败可运行 `login`。
+```toml
+port = 9000
+max_concurrent = 4
+```
+
+常用选项支持放在子命令前后，不会写回配置文件：
+
+| TOML 字段 | 命令行选项 | 默认值 | 含义 |
+| --- | --- | --- | --- |
+| `region` | `--region` | `"auto"` | 自动选择服务区域，也可指定 `yellow` / `green` |
+| `port` | `--port` | `8787` | 本地监听端口 |
+| `timeout` | `--timeout` | `120` | 单次网络操作超时，秒 |
+| `request_timeout` | `--request-timeout` | `600` | 整个推理请求时限，包含流式输出，秒 |
+| `max_concurrent` | `--max-concurrent` | `3` | 同时处理的推理请求数，超限返回 429 |
+| `max_output_tokens` | `--max-output-tokens` | 未设置 | 客户端未指定时的输出长度；Messages / Responses 再回退到模型目录上限，缺失时由上游决定 |
+| `environment_proxy` | `--environment-proxy` | `false` | 使用环境代理；`--environment-proxy=false` 可覆盖文件中的 `true` |
+| `ca_file` | `--ca-file` | 未设置 | 自定义 CA 的 PEM 文件路径 |
+
+网关仅监听本机回环地址，不校验本地客户端 key。登录会话 `session.json` 和模型目录缓存 `catalog-cache.json` 保存在选中配置文件旁；未使用配置文件时保存在默认查找目录。它们由网关维护，无需手动配置。Windows 会话使用当前用户 DPAPI 保护，其他系统以 0600 权限保存。会话临近过期时自动刷新，刷新失败可运行 `login`。
 
 ## 模型目录与推理参数
 
