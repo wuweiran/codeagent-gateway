@@ -11,14 +11,25 @@ use std::{
     path::PathBuf,
     sync::Arc,
 };
+#[cfg(windows)]
+const CLI_NAME: &str = ".\\codeagent-gateway.exe";
+#[cfg(not(windows))]
+const CLI_NAME: &str = "./codeagent-gateway";
+
+fn help_examples() -> String {
+    format!(
+        "快速开始：\n  {CLI_NAME}                         登录并启动；Windows 也可双击 exe\n  {CLI_NAME} start --port 9000       使用指定端口启动\n  {CLI_NAME} login                   重新登录\n  {CLI_NAME} models                  查看可用模型\n  {CLI_NAME} init                    按需生成 gateway.toml\n  {CLI_NAME} help start              查看启动命令的参数\n\n登录：输入 W3 账号；密码隐藏输入，直接回车使用浏览器登录。按 Ctrl+C 停止服务。\n默认地址：http://127.0.0.1:8787；客户端 API key 填 local。\n配置：无需配置文件。命令行参数 > 配置文件 > 内置默认值。\n自动查找 gateway.toml，其次 gateway.json；也可用 --config 指定文件。\nWindows 无参数启动在 exe 目录查找，其他情况在当前工作目录查找。"
+    )
+}
+
 #[derive(Parser)]
-#[command(version, about = "CodeAgent 本地 API 网关")]
+#[command(version, about = "CodeAgent 本地 API 网关", after_help = help_examples())]
 struct Cli {
     #[arg(long, global = true, help = "可选配置文件（TOML 或旧版 JSON）")]
     config: Option<PathBuf>,
     #[command(flatten)]
     overrides: Overrides,
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help = "启用调试日志，便于排查错误")]
     debug: bool,
     #[command(subcommand)]
     command: Option<Command>,
@@ -28,13 +39,19 @@ enum Command {
     /// 按需生成 TOML 配置，不覆盖已有文件
     Init,
     /// 启动网关（省略子命令时的默认行为）
+    #[command(
+        after_help = format!("复用已有登录状态；首次使用会提示登录。密码留空可使用浏览器登录。\n例如：{CLI_NAME} start --port 9000 --max-concurrent 4")
+    )]
     Start {
-        #[arg(long)]
+        #[arg(long, help = "W3 账号；需要登录时，省略则交互输入")]
         account: Option<String>,
     },
     /// 重新登录 W3 账号
+    #[command(
+        after_help = "密码通过隐藏输入读取，不保存。直接回车使用浏览器登录，遇到 MFA 也转到浏览器。"
+    )]
     Login {
-        #[arg(long)]
+        #[arg(long, help = "W3 账号；省略则交互输入")]
         account: Option<String>,
     },
     /// 查询可用模型
@@ -59,6 +76,9 @@ async fn login(b: &Backend, account: Option<&str>) -> Result<()> {
 }
 async fn run(cli: Cli, base: PathBuf) -> Result<()> {
     let command = cli.command.unwrap_or(Command::Start { account: None });
+    if matches!(command, Command::Start { .. } | Command::Serve) {
+        println!("使用帮助：{CLI_NAME} --help；命令详情：{CLI_NAME} help start");
+    }
     if matches!(command, Command::Init) {
         let path = config::initialize(cli.config.as_deref(), &base, &cli.overrides)?;
         console::status("已创建", &path.display().to_string(), "36");

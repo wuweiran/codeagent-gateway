@@ -30,7 +30,8 @@ cargo build --locked --release
 
 | 命令 | 用途 |
 | --- | --- |
-| `start` | 初始化、登录并启动服务 |
+| `--help` / `help` | 查看命令、参数和使用示例；`help start` 查看启动参数 |
+| `start` | 登录并启动服务 |
 | `init` | 按需生成 `gateway.toml`，不覆盖已有配置 |
 | `login` | 重新登录 |
 | `models` | 查询并显示模型目录 |
