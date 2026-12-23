@@ -14,6 +14,19 @@
 .\codeagent-gateway.exe start
 ```
 
+查看全部命令、参数和使用示例：
+
+```powershell
+.\codeagent-gateway.exe --help
+```
+
+`-h` 或 `help` 也可查看帮助。查看某个命令的详细用法：
+
+```powershell
+.\codeagent-gateway.exe help start
+.\codeagent-gateway.exe login --help
+```
+
 `start` 无需配置文件即可运行：使用内置默认值，复用或刷新登录会话，获取模型目录，然后监听 `127.0.0.1:8787`。首次登录输入 W3 账号；密码隐藏输入，留空则打开浏览器登录，遇到 MFA 也转到浏览器。密码不保存。
 
 启动后，终端显示可用模型的真实 ID、token 上限和客户端地址。保持终端运行，按 Ctrl+C 停止。
