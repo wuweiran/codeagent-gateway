@@ -466,7 +466,7 @@ impl Backend {
         {
             return Ok(false);
         }
-        let page = self.authorize(auth.clone(), None).await?;
+        let page = self.authorize(auth.clone(), None, None).await?;
         let form = {
             let doc = scraper::Html::parse_document(&page.1);
             let fs = scraper::Selector::parse("form").unwrap();
@@ -496,7 +496,7 @@ impl Backend {
             )?;
             fields.retain(|(k, _)| k != "authorize");
             fields.push(("authorize".into(), "1".into()));
-            self.authorize(target, Some(fields)).await?;
+            self.authorize(target, Some(fields), Some(auth)).await?;
         }
         Ok(true)
     }
@@ -504,18 +504,30 @@ impl Backend {
         &self,
         mut url: Url,
         mut fields: Option<Vec<(String, String)>>,
+        referer: Option<&Url>,
     ) -> Result<(Url, String)> {
+        let stage = if fields.is_some() {
+            "consent"
+        } else {
+            "authorize"
+        };
         let allowed: Vec<_> = ["api_base", "auth_base", "login_url"]
             .iter()
             .filter_map(|k| Url::parse(&endpoint(&self.w3, k)).ok().map(|u| u.origin()))
             .collect();
-        for _ in 0..10 {
+        for hop in 0..10 {
             require(
                 allowed.contains(&url.origin()),
                 "Authorization redirected outside configured service",
             )?;
             let mut req = if let Some(ref f) = fields {
-                self.client.post(url.clone()).form(f)
+                let mut req = self.client.post(url.clone()).form(f);
+                if let Some(source) = referer.filter(|source| source.origin() == url.origin()) {
+                    req = req
+                        .header("Origin", source.origin().ascii_serialization())
+                        .header("Referer", source.as_str());
+                }
+                req
             } else {
                 self.client.get(url.clone())
             };
@@ -559,7 +571,19 @@ impl Backend {
                 }
                 continue;
             }
-            require(resp.status().is_success(), "SSO authorization failed")?;
+            if !resp.status().is_success() {
+                return Err(Error::new(
+                    resp.status().as_u16(),
+                    "w3_authorize_error",
+                    format!(
+                        "W3 [{stage}] HTTP {}; method={}; endpoint={}{}; redirects={hop}",
+                        resp.status().as_u16(),
+                        if fields.is_some() { "POST" } else { "GET" },
+                        url.origin().ascii_serialization(),
+                        url.path()
+                    ),
+                ));
+            }
             let bytes = bounded(resp, 2 * 1024 * 1024).await?;
             return Ok((url, String::from_utf8_lossy(&bytes).into_owned()));
         }
@@ -938,4 +962,101 @@ pub fn request_sizes(body: &Value, wire_bytes: usize) -> Value {
     }
     let (count, bytes) = images(&body["messages"]);
     json!({"total_bytes":wire_bytes,"messages_bytes_including_images":size(&body["messages"]),"image_blocks_bytes_within_messages":bytes,"image_count":count,"tool_definitions_bytes":(["tools","functions"].iter().filter_map(|k|body.get(k)).map(size).sum::<usize>()),"message_count":body["messages"].as_array().map(Vec::len)})
+}
+
+#[cfg(test)]
+mod authorization_tests {
+    use super::*;
+    use axum::{
+        Json, Router,
+        http::StatusCode,
+        response::{Html, Redirect},
+        routing::{get, post},
+    };
+
+    async fn mock(app: Router) -> (Backend, Url, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let mut backend = Backend::new(json!({}), Path::new(".")).unwrap();
+        // Only the local fixture uses HTTP; production endpoints require HTTPS.
+        backend.w3 =
+            json!({"login_url":format!("{base}/login"), "auth_base":base, "api_base":base});
+        (backend, Url::parse(&base).unwrap(), server)
+    }
+
+    #[tokio::test]
+    async fn password_consent_sends_headers_cookies_and_hidden_fields() {
+        let app = Router::new()
+            .route("/login", post(|Json(body): Json<Value>| async move {
+                assert_eq!(body["password"], "fixture-password");
+                ([("set-cookie", "hwssot=fixture-sso; Path=/; HttpOnly")],
+                    Json(json!({"accountInfo":{"userAccount":"user"}})))
+            }))
+            .route("/oauth2/authorize", get(|h: HeaderMap| async move {
+                assert!(h["cookie"].to_str().unwrap().contains("hwssot=fixture-sso"));
+                Html("<form action='/consent'><input type='hidden' name='csrf' value='fixture-csrf'></form>")
+            }))
+            .route("/consent", post(|h: HeaderMap, body: String| async move {
+                let origin = format!("http://{}", h["host"].to_str().unwrap());
+                assert_eq!(h["origin"].to_str().unwrap(), origin);
+                assert_eq!(h["referer"].to_str().unwrap(), format!("{origin}/oauth2/authorize?client_code=fixture"));
+                assert!(h["cookie"].to_str().unwrap().contains("hwssot=fixture-sso"));
+                assert_eq!(body, "csrf=fixture-csrf&authorize=1");
+                Redirect::to("/callback")
+            }))
+            .route("/callback", get(|h: HeaderMap| async move {
+                assert!(!h.contains_key("origin"));
+                assert!(!h.contains_key("referer"));
+                "authorized"
+            }));
+        let (backend, base, server) = mock(app).await;
+        let auth = base.join("/oauth2/authorize?client_code=fixture").unwrap();
+        assert!(
+            backend
+                .password_login("user", "fixture-password", &auth)
+                .await
+                .unwrap()
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn authorization_errors_identify_stage_and_redirect_without_query() {
+        let app = Router::new()
+            .route(
+                "/start",
+                get(|| async { Redirect::to("/failed?code=secret") }),
+            )
+            .route(
+                "/failed",
+                get(|| async { StatusCode::BAD_REQUEST }).post(|| async { StatusCode::FORBIDDEN }),
+            );
+        let (backend, base, server) = mock(app).await;
+        let error = backend
+            .authorize(base.join("/start").unwrap(), None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, 400);
+        assert!(
+            error
+                .message
+                .contains("W3 [authorize] HTTP 400; method=GET;")
+        );
+        assert!(error.message.ends_with("/failed; redirects=1"));
+        assert!(!error.message.contains("secret"));
+        let error = backend
+            .authorize(base.join("/failed").unwrap(), Some(vec![]), Some(&base))
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, 403);
+        assert!(
+            error
+                .message
+                .contains("W3 [consent] HTTP 403; method=POST;")
+        );
+        server.abort();
+    }
 }
