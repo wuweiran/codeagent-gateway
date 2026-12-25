@@ -59,7 +59,7 @@ impl Backend {
             config.get("backend").is_none_or(|v| v == "w3"),
             "Only CodeAgent is supported",
         )?;
-        let mut w3 = json!({"login_url":"https://login.huawei.com/login1/rest/hwidcenter/login","auth_base":"https://ssoproxysvr.cd-cloud-ssoproxysvr.szv.dragon.tools.huawei.com/ssoproxysvr","api_base":"https://codeagentcli.rnd.huawei.com/codeAgentPro","client_id":"com.huawei.devmind.codebot.apibot","scope":"1000:1002","scope_resource":"devuc","client_version":"1.2615.01","department":""});
+        let mut w3 = json!({"login_url":"https://login.huawei.com/login1/rest/hwidcenter/login","auth_base":"https://ssoproxysvr.cd-cloud-ssoproxysvr.szv.dragon.tools.huawei.com/ssoproxysvr","api_base":"https://codeagentcli.rnd.huawei.com/codeAgentPro","client_id":"com.huawei.devmind.codebot.apibot","scope":"1000","scope_resource":"devuc","client_version":"1.2615.01","department":""});
         if let Some(o) = config["w3"].as_object() {
             w3.as_object_mut().unwrap().extend(o.clone());
         }
