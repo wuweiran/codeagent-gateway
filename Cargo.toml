@@ -1,6 +1,6 @@
 [package]
 name = "codeagent-gateway"
-version = "0.2.0-rc.2"
+version = "0.2.0-rc.3"
 edition = "2024"
 description = "Local CodeAgent protocol gateway"
 
