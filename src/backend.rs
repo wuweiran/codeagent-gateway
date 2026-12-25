@@ -906,16 +906,26 @@ pub fn wire_body(body: &mut Value) -> Result<Vec<u8>> {
     let mut bytes = serde_json::to_vec(body)?;
     if bytes.len() > 4 * 1024 * 1024 {
         let before = bytes.len();
+        let mut remaining = before;
+        let replacement = json!({"type":"text","text":""});
+        let replacement_bytes = serde_json::to_vec(&replacement)?.len();
         let mut count = 0;
         if let Some(messages) = body["messages"].as_array_mut() {
-            for m in messages {
+            'messages: for m in messages {
                 if let Some(parts) = m["content"].as_array_mut() {
                     for p in parts {
+                        if remaining <= 4 * 1024 * 1024 {
+                            break 'messages;
+                        }
                         if matches!(
                             p["type"].as_str(),
                             Some("image" | "image_url" | "input_image")
                         ) {
-                            *p = json!({"type":"text","text":""});
+                            // Compact JSON sizes are additive: account for only the
+                            // replaced block, avoiding a full serialization per image.
+                            remaining =
+                                remaining - serde_json::to_vec(p)?.len() + replacement_bytes;
+                            *p = replacement.clone();
                             count += 1;
                         }
                     }
@@ -928,7 +938,7 @@ pub fn wire_body(body: &mut Value) -> Result<Vec<u8>> {
                 images = count,
                 before,
                 after = bytes.len(),
-                "上游请求超过 4 MiB，已清空图片内容"
+                "上游请求超过 4 MiB，已从最旧图片开始按需清空内容"
             );
         }
     }
