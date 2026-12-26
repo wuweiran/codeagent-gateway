@@ -18,6 +18,60 @@ use tokio::sync::Mutex;
 
 const YELLOW: &str = "https://snapengine.cida.cce.prod-szv-y.dragon.tools.huawei.com";
 const GREEN: &str = "https://snapengine.cida.cce.prod-szv-g.dragon.tools.huawei.com";
+
+fn auth_error_body(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(&bytes[..bytes.len().min(65536)])
+        .chars()
+        .flat_map(|c| {
+            if c.is_control() {
+                c.escape_default().collect::<Vec<_>>()
+            } else {
+                vec![c]
+            }
+        })
+        .collect()
+}
+
+async fn read_auth_response(mut response: reqwest::Response, stage: &str) -> Result<Value> {
+    let status = response.status().as_u16();
+    if !(200..300).contains(&status) {
+        let mut raw = Vec::new();
+        while raw.len() < 65536 {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    raw.extend_from_slice(&chunk[..chunk.len().min(65536 - raw.len())])
+                }
+                _ => break,
+            }
+        }
+        return Err(Error::new(
+            status,
+            "w3_login_error",
+            format!("W3 [{stage}] HTTP {status}: {}", auth_error_body(&raw)),
+        ));
+    }
+    let raw = bounded(response, 2 * 1024 * 1024).await?;
+    serde_json::from_slice(&raw).map_err(|_| {
+        Error::upstream(format!(
+            "W3 [{stage}] Expected JSON: {}",
+            auth_error_body(&raw)
+        ))
+    })
+}
+
+fn auth_business(payload: Value, stage: &str) -> Result<Value> {
+    catalog::business(payload.clone()).map_err(|e| {
+        Error::new(
+            e.status,
+            "w3_login_error",
+            format!(
+                "W3 [{stage}] {}: {}",
+                e.message,
+                auth_error_body(payload.to_string().as_bytes())
+            ),
+        )
+    })
+}
 struct State {
     session: Option<Value>,
     region: Option<String>,
@@ -330,6 +384,15 @@ impl Backend {
     pub async fn login(&self, account: &str, password: &str) -> Result<()> {
         require(!account.trim().is_empty(), "Account is required")?;
         let account = account.trim();
+        if !password.is_empty()
+            && let Some(token) = self.password_login(account, password).await?
+        {
+            let session = self.token(
+                json!({"access_token": token, "expires_in": 259200}),
+                account,
+            )?;
+            return self.verify_and_save(session, account).await;
+        }
         let code = uid("");
         let mut callback = Url::parse(&format!(
             "{}/oauth/callback",
@@ -352,16 +415,9 @@ impl Backend {
                 self.w3["scope_resource"].as_str().unwrap_or(""),
             ),
         ]);
-        let authorized = if password.is_empty() {
-            false
-        } else {
-            self.password_login(account, password, &auth).await?
-        };
-        if !authorized {
-            println!("请在浏览器完成 W3 登录和多因素认证，按 Ctrl+C 可取消。");
-            if webbrowser::open(auth.as_str()).is_err() {
-                println!("{auth}");
-            }
+        println!("请在浏览器完成 W3 登录和多因素认证，按 Ctrl+C 可取消。");
+        if webbrowser::open(auth.as_str()).is_err() {
+            println!("{auth}");
         }
         let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
         while tokio::time::Instant::now() < deadline {
@@ -376,57 +432,8 @@ impl Backend {
                 Ok(v) => {
                     let data = v.get("data").unwrap_or(&v);
                     if data["access_token"].as_str().is_some_and(|s| !s.is_empty()) {
-                        let mut session = self.token(v, account)?;
-                        let detail = catalog::business(
-                            self.json(
-                                &format!(
-                                    "{}/auth/internal/getUserDetail",
-                                    endpoint(&self.w3, "api_base")
-                                ),
-                                Some(json!({})),
-                                headers(vec![
-                                    (
-                                        "x-auth-token",
-                                        session["access_token"].as_str().unwrap().into(),
-                                    ),
-                                    ("x-agent-user-account", account.into()),
-                                ])?,
-                            )
-                            .await?,
-                        )?;
-                        require(
-                            detail.get("departmentPath").is_some()
-                                || detail["userAccount"].is_string()
-                                || detail["account"].is_string(),
-                            "W3 user details could not be verified",
-                        )?;
-                        require(
-                            detail["userAccount"]
-                                .as_str()
-                                .or(detail["account"].as_str())
-                                .is_none_or(|s| s.eq_ignore_ascii_case(account)),
-                            "W3 user details belong to another account",
-                        )?;
-                        session["department"] = self.w3["department"]
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                            .or(detail["departmentPath"].as_str())
-                            .unwrap_or("")
-                            .into();
-                        let r = detail["region"].as_str().unwrap_or("").to_lowercase();
-                        let r = match r.as_str() {
-                            "y" => "yellow",
-                            "g" => "green",
-                            r => r,
-                        };
-                        if matches!(r, "yellow" | "green") {
-                            session["region"] = r.into();
-                        }
-                        storage::save(&self.path, &session)?;
-                        let mut state = self.state.lock().await;
-                        state.session = Some(session);
-                        state.region = None;
-                        return Ok(());
+                        let session = self.token(v, account)?;
+                        return self.verify_and_save(session, account).await;
                     }
                 }
                 Err(e) if [401, 403, 404, 425, 429, 500, 502, 503, 504].contains(&e.status) => {}
@@ -440,154 +447,151 @@ impl Backend {
             "W3 browser login timed out",
         ))
     }
-    async fn password_login(&self, account: &str, password: &str, auth: &Url) -> Result<bool> {
-        let response=self.json(&endpoint(&self.w3,"login_url"),Some(json!({"loginAccount":account,"uid":account,"password":password,"encryptedPasswordSwitch":"off"})),HeaderMap::new()).await?;
-        if response["accountInfo"]["bifactor"] == true
-            || response["accountInfo"]["bifactor"] == "true"
-        {
-            return Ok(false);
+    async fn verify_and_save(&self, mut session: Value, account: &str) -> Result<()> {
+        let detail = auth_business(
+            self.auth_json(
+                "verify",
+                &format!(
+                    "{}/auth/internal/getUserDetail",
+                    endpoint(&self.w3, "api_base")
+                ),
+                Some(json!({})),
+                headers(vec![
+                    (
+                        "x-auth-token",
+                        session["access_token"].as_str().unwrap().into(),
+                    ),
+                    ("x-agent-user-account", account.into()),
+                ])?,
+            )
+            .await?,
+            "verify",
+        )?;
+        require(
+            detail.get("departmentPath").is_some()
+                || detail["userAccount"].is_string()
+                || detail["account"].is_string(),
+            "W3 user details could not be verified",
+        )?;
+        require(
+            detail["userAccount"]
+                .as_str()
+                .or(detail["account"].as_str())
+                .is_none_or(|s| s.eq_ignore_ascii_case(account)),
+            "W3 user details belong to another account",
+        )?;
+        session["department"] = self.w3["department"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or(detail["departmentPath"].as_str())
+            .unwrap_or("")
+            .into();
+        let r = detail["region"].as_str().unwrap_or("").to_lowercase();
+        let r = match r.as_str() {
+            "y" => "yellow",
+            "g" => "green",
+            r => r,
+        };
+        if matches!(r, "yellow" | "green") {
+            session["region"] = r.into();
         }
-        let response = catalog::business(response)?;
+        storage::save(&self.path, &session)?;
+        let mut state = self.state.lock().await;
+        state.session = Some(session);
+        state.region = None;
+        Ok(())
+    }
+    async fn auth_json(
+        &self,
+        stage: &str,
+        url: &str,
+        body: Option<Value>,
+        h: HeaderMap,
+    ) -> Result<Value> {
+        let mut request = self.client.post(url).headers(h);
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = request.send().await.map_err(|e| {
+            let e = Error::from(e);
+            Error::new(
+                e.status,
+                "w3_login_error",
+                format!("W3 [{stage}] {}", e.message),
+            )
+        })?;
+        read_auth_response(response, stage).await
+    }
+    async fn password_login(&self, account: &str, password: &str) -> Result<Option<String>> {
+        let login_url = endpoint(&self.w3, "login_url");
+        let response = self.client.post(&login_url)
+            .json(&json!({"loginAccount":account,"uid":account,"password":password,"encryptedPasswordSwitch":"off"}))
+            .send().await?;
+        // Capture all cookies returned by password SSO, including cookies whose
+        // Path/Domain would prevent the jar from attaching them to the API host.
+        let mut cookies: std::collections::BTreeMap<String, String> = response
+            .cookies()
+            .map(|c| (c.name().to_string(), c.value().to_string()))
+            .collect();
+        if let Some(header) = self.jar.cookies(&Url::parse(&login_url).unwrap())
+            && let Ok(value) = header.to_str()
+        {
+            for pair in value.split(';') {
+                if let Some((name, value)) = pair.trim().split_once('=') {
+                    cookies.insert(name.to_string(), value.to_string());
+                }
+            }
+        }
+        let response = read_auth_response(response, "password").await?;
+        let info = response
+            .get("data")
+            .filter(|v| v.is_object())
+            .unwrap_or(&response);
+        if matches!(info["accountInfo"]["bifactor"].as_str(), Some("true" | "1"))
+            || info["accountInfo"]["bifactor"] == true
+            || info["accountInfo"]["bifactor"] == 1
+        {
+            return Ok(None);
+        }
+        let response = auth_business(response, "password")?;
         require(
             response["accountInfo"]["userAccount"]
                 .as_str()
+                .or(response["accountInfo"]["account"].as_str())
                 .is_none_or(|s| s.eq_ignore_ascii_case(account)),
             "SSO returned different account",
         )?;
-        let login_url = Url::parse(&endpoint(&self.w3, "login_url")).unwrap();
-        if !self
-            .jar
-            .cookies(&login_url)
-            .and_then(|h| h.to_str().ok().map(str::to_string))
-            .is_some_and(|s| {
-                s.split("; ")
-                    .any(|p| p.starts_with("hwssot=") || p.starts_with("hwsso_login="))
-            })
-        {
-            return Ok(false);
+        require(!cookies.is_empty(), "W3 [password] SSO returned no cookies")?;
+        let mut pairs = Vec::new();
+        for name in ["hwssot", "hwssot3", "hwsso_login", "login_sid"] {
+            if let Some(value) = cookies.remove(name) {
+                pairs.push(format!("{name}={value}"));
+            }
         }
-        let page = self.authorize(auth.clone(), None, None).await?;
-        let form = {
-            let doc = scraper::Html::parse_document(&page.1);
-            let fs = scraper::Selector::parse("form").unwrap();
-            let ins = scraper::Selector::parse("input[type=hidden][name]").unwrap();
-            doc.select(&fs).next().map(|f| {
-                (
-                    f.value().attr("action").unwrap_or("").to_string(),
-                    f.select(&ins)
-                        .map(|e| {
-                            (
-                                e.value().attr("name").unwrap().to_string(),
-                                e.value().attr("value").unwrap_or("").to_string(),
-                            )
-                        })
-                        .collect::<Vec<_>>(),
-                )
-            })
-        };
-        if let Some((action, mut fields)) = form {
-            let target = page
-                .0
-                .join(&action)
-                .map_err(|_| Error::bad("Invalid consent action"))?;
-            require(
-                target.origin() == auth.origin(),
-                "Consent points outside authorization service",
-            )?;
-            fields.retain(|(k, _)| k != "authorize");
-            fields.push(("authorize".into(), "1".into()));
-            self.authorize(target, Some(fields), Some(auth)).await?;
-        }
-        Ok(true)
-    }
-    async fn authorize(
-        &self,
-        mut url: Url,
-        mut fields: Option<Vec<(String, String)>>,
-        referer: Option<&Url>,
-    ) -> Result<(Url, String)> {
-        let stage = if fields.is_some() {
-            "consent"
-        } else {
-            "authorize"
-        };
-        let allowed: Vec<_> = ["api_base", "auth_base", "login_url"]
-            .iter()
-            .filter_map(|k| Url::parse(&endpoint(&self.w3, k)).ok().map(|u| u.origin()))
-            .collect();
-        for hop in 0..10 {
-            require(
-                allowed.contains(&url.origin()),
-                "Authorization redirected outside configured service",
-            )?;
-            let mut req = if let Some(ref f) = fields {
-                let mut req = self.client.post(url.clone()).form(f);
-                if let Some(source) = referer.filter(|source| source.origin() == url.origin()) {
-                    req = req
-                        .header("Origin", source.origin().ascii_serialization())
-                        .header("Referer", source.as_str());
-                }
-                req
-            } else {
-                self.client.get(url.clone())
-            };
-            let login = Url::parse(&endpoint(&self.w3, "login_url")).unwrap();
-            let mut cookies = std::collections::BTreeMap::new();
-            for (source, only_sso) in [(&url, false), (&login, true)] {
-                if let Some(header) = self.jar.cookies(source)
-                    && let Ok(value) = header.to_str()
-                {
-                    for pair in value.split("; ") {
-                        if let Some((name, value)) = pair.split_once('=')
-                            && (!only_sso || matches!(name, "hwssot" | "hwsso_login"))
-                        {
-                            cookies.insert(name.to_string(), value.to_string());
-                        }
-                    }
-                }
-            }
-            if !cookies.is_empty() {
-                req = req.header(
-                    "Cookie",
-                    cookies
-                        .into_iter()
-                        .map(|(k, v)| format!("{k}={v}"))
-                        .collect::<Vec<_>>()
-                        .join("; "),
-                );
-            }
-            let resp = req.send().await?;
-            if resp.status().is_redirection() {
-                let location = resp
-                    .headers()
-                    .get("location")
-                    .and_then(|h| h.to_str().ok())
-                    .ok_or_else(|| Error::bad("Invalid authorization redirect"))?;
-                url = url
-                    .join(location)
-                    .map_err(|_| Error::bad("Invalid redirect"))?;
-                if !matches!(resp.status().as_u16(), 307 | 308) {
-                    fields = None;
-                }
-                continue;
-            }
-            if !resp.status().is_success() {
-                return Err(Error::new(
-                    resp.status().as_u16(),
-                    "w3_authorize_error",
-                    format!(
-                        "W3 [{stage}] HTTP {}; method={}; endpoint={}{}; redirects={hop}",
-                        resp.status().as_u16(),
-                        if fields.is_some() { "POST" } else { "GET" },
-                        url.origin().ascii_serialization(),
-                        url.path()
-                    ),
-                ));
-            }
-            let bytes = bounded(resp, 2 * 1024 * 1024).await?;
-            return Ok((url, String::from_utf8_lossy(&bytes).into_owned()));
-        }
-        Err(Error::bad("Too many authorization redirects"))
+        pairs.extend(
+            cookies
+                .into_iter()
+                .map(|(name, value)| format!("{name}={value}")),
+        );
+        let reply = self
+            .auth_json(
+                "cookie-token",
+                &format!(
+                    "{}/opsService/cookie/getToken",
+                    endpoint(&self.w3, "api_base")
+                ),
+                Some(json!({})),
+                headers(vec![("Cookie", pairs.join("; "))])?,
+            )
+            .await?;
+        let token = auth_business(reply, "cookie-token")?;
+        let token = token
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                Error::upstream("W3 [cookie-token] Expected a non-empty token in data")
+            })?;
+        Ok(Some(token.to_string()))
     }
     pub async fn completion(
         &self,
@@ -977,14 +981,9 @@ pub fn request_sizes(body: &Value, wire_bytes: usize) -> Value {
 #[cfg(test)]
 mod authorization_tests {
     use super::*;
-    use axum::{
-        Json, Router,
-        http::StatusCode,
-        response::{Html, Redirect},
-        routing::{get, post},
-    };
+    use axum::{Json, Router, http::StatusCode, response::AppendHeaders, routing::post};
 
-    async fn mock(app: Router) -> (Backend, Url, tokio::task::JoinHandle<()>) {
+    async fn mock(app: Router) -> (Backend, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -992,81 +991,89 @@ mod authorization_tests {
         });
         let mut backend = Backend::new(json!({}), Path::new(".")).unwrap();
         // Only the local fixture uses HTTP; production endpoints require HTTPS.
-        backend.w3 =
-            json!({"login_url":format!("{base}/login"), "auth_base":base, "api_base":base});
-        (backend, Url::parse(&base).unwrap(), server)
+        backend.w3["login_url"] = format!("{base}/login").into();
+        backend.w3["auth_base"] = base.clone().into();
+        backend.w3["api_base"] = base.into();
+        (backend, server)
     }
 
     #[tokio::test]
-    async fn password_consent_sends_headers_cookies_and_hidden_fields() {
+    async fn password_cookie_exchange_verifies_and_saves_session() {
         let app = Router::new()
             .route("/login", post(|Json(body): Json<Value>| async move {
                 assert_eq!(body["password"], "fixture-password");
-                ([("set-cookie", "hwssot=fixture-sso; Path=/; HttpOnly")],
-                    Json(json!({"accountInfo":{"userAccount":"user"}})))
+                (AppendHeaders([("set-cookie", "login_sid=sid; Path=/"),
+                  ("set-cookie", "hwsso_login=login; Path=/"),
+                  ("set-cookie", "hwssot3=t3; Path=/sso"),
+                  ("set-cookie", "hwssot=t; Path=/"),
+                  ("set-cookie", "other_sso=extra; Path=/sso")]),
+                 Json(json!({"accountInfo":{"userAccount":"user"}})))
             }))
-            .route("/oauth2/authorize", get(|h: HeaderMap| async move {
-                assert!(h["cookie"].to_str().unwrap().contains("hwssot=fixture-sso"));
-                Html("<form action='/consent'><input type='hidden' name='csrf' value='fixture-csrf'></form>")
+            .route("/opsService/cookie/getToken", post(|h: HeaderMap, Json(body): Json<Value>| async move {
+                assert_eq!(h.get_all("cookie").iter().count(), 1);
+                assert_eq!(h["cookie"], "hwssot=t; hwssot3=t3; hwsso_login=login; login_sid=sid; other_sso=extra");
+                assert_eq!(body, json!({}));
+                Json(json!({"code":200,"data":"fixture-token"}))
             }))
-            .route("/consent", post(|h: HeaderMap, body: String| async move {
-                let origin = format!("http://{}", h["host"].to_str().unwrap());
-                assert_eq!(h["origin"].to_str().unwrap(), origin);
-                assert_eq!(h["referer"].to_str().unwrap(), format!("{origin}/oauth2/authorize?client_code=fixture"));
-                assert!(h["cookie"].to_str().unwrap().contains("hwssot=fixture-sso"));
-                assert_eq!(body, "csrf=fixture-csrf&authorize=1");
-                Redirect::to("/callback")
-            }))
-            .route("/callback", get(|h: HeaderMap| async move {
-                assert!(!h.contains_key("origin"));
-                assert!(!h.contains_key("referer"));
-                "authorized"
+            .route("/auth/internal/getUserDetail", post(|h: HeaderMap| async move {
+                assert_eq!(h["x-auth-token"], "fixture-token");
+                assert_eq!(h["x-agent-user-account"], "user");
+                Json(json!({"code":200,"data":{"userAccount":"user","departmentPath":"fixture-dept","region":"G"}}))
             }));
-        let (backend, base, server) = mock(app).await;
-        let auth = base.join("/oauth2/authorize?client_code=fixture").unwrap();
-        assert!(
-            backend
-                .password_login("user", "fixture-password", &auth)
-                .await
-                .unwrap()
-        );
+        let (mut backend, server) = mock(app).await;
+        let dir = std::env::temp_dir().join(uid("gateway-login-"));
+        std::fs::create_dir(&dir).unwrap();
+        backend.path = dir.join("session.json");
+        let started = now();
+        backend.login("user", "fixture-password").await.unwrap();
+        let session = storage::load(&backend.path).unwrap();
+        assert_eq!(session["access_token"], "fixture-token");
+        assert_eq!(session["refresh_token"], "");
+        assert_eq!(session["department"], "fixture-dept");
+        assert_eq!(session["region"], "green");
+        let expires = session["expires"].as_f64().unwrap();
+        assert!(expires >= started + 259200. && expires <= now() + 259200.);
+        std::fs::remove_dir_all(dir).unwrap();
         server.abort();
     }
 
     #[tokio::test]
-    async fn authorization_errors_identify_stage_and_redirect_without_query() {
+    async fn password_mfa_falls_back_and_exchange_errors_include_response() {
         let app = Router::new()
             .route(
-                "/start",
-                get(|| async { Redirect::to("/failed?code=secret") }),
+                "/login",
+                post(|Json(body): Json<Value>| async move {
+                    (
+                        [("set-cookie", "hwssot=fixture; Path=/")],
+                        Json(json!({"accountInfo":{"bifactor":body["loginAccount"] == "mfa"}})),
+                    )
+                }),
             )
             .route(
-                "/failed",
-                get(|| async { StatusCode::BAD_REQUEST }).post(|| async { StatusCode::FORBIDDEN }),
+                "/opsService/cookie/getToken",
+                post(|| async {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"message":"SSO cookie rejected"})),
+                    )
+                }),
             );
-        let (backend, base, server) = mock(app).await;
+        let (backend, server) = mock(app).await;
+        assert!(
+            backend
+                .password_login("mfa", "fixture-password")
+                .await
+                .unwrap()
+                .is_none()
+        );
         let error = backend
-            .authorize(base.join("/start").unwrap(), None, None)
+            .password_login("user", "fixture-password")
             .await
             .unwrap_err();
         assert_eq!(error.status, 400);
-        assert!(
-            error
-                .message
-                .contains("W3 [authorize] HTTP 400; method=GET;")
-        );
-        assert!(error.message.ends_with("/failed; redirects=1"));
-        assert!(!error.message.contains("secret"));
-        let error = backend
-            .authorize(base.join("/failed").unwrap(), Some(vec![]), Some(&base))
-            .await
-            .unwrap_err();
-        assert_eq!(error.status, 403);
-        assert!(
-            error
-                .message
-                .contains("W3 [consent] HTTP 403; method=POST;")
-        );
+        assert!(error.message.contains("W3 [cookie-token] HTTP 400"));
+        assert!(error.message.contains("SSO cookie rejected"));
+        assert!(!error.message.contains("fixture-password"));
         server.abort();
     }
 }
