@@ -117,7 +117,16 @@ pub fn codex(rows: &[Value]) -> Value {
         let modalities=object(&row["modalities"]);let inputs:Vec<&str>=["text","image"].into_iter().filter(|s|modalities["input"].as_array().is_some_and(|a|a.iter().any(|v|v==s))).collect();
         let mut model=json!({"slug":row["id"],"display_name":row["id"],"description":"CodeAgent gateway model","base_instructions":instructions,"model_messages":{"instructions_template":instructions},"supported_reasoning_levels":levels,"shell_type":"shell_command","visibility":"list","supported_in_api":true,"priority":i,"support_verbosity":false,"truncation_policy":{"mode":"tokens","limit":10000},"experimental_supported_tools":["request_user_input_async","send_message_to_user_async","clock"],"input_modalities":if inputs.is_empty(){vec!["text"]}else{inputs},"supports_search_tool":false,"use_responses_lite":false,"upgrade":null});
         if switch==Some(false){model["default_reasoning_level"]="none".into();}else if let Some(e)=effort.filter(|e|matches!(*e,"none"|"minimal"|"low"|"medium"|"high"|"xhigh")&&!(switch==Some(true)&&*e=="none")){model["default_reasoning_level"]=e.into();}
-        if let Some(n)=row["context_window"].as_u64(){model["context_window"]=n.into();}model
+        if let Some(n)=row["context_window"].as_u64(){model["context_window"]=n.into();}
+        let ninety_percent = |n: u64| (u128::from(n) * 9 / 10) as u64;
+        if let Some(input_limit) = row["max_input_tokens"].as_u64().filter(|n| *n > 0) {
+            let limit = ninety_percent(input_limit);
+            let default_limit = row["context_window"].as_u64().filter(|n| *n > 0).map(ninety_percent);
+            if limit > 0 && default_limit.is_none_or(|default| limit < default) {
+                model["auto_compact_token_limit"] = limit.into();
+            }
+        }
+        model
     }).collect();
     json!({"models":models})
 }
