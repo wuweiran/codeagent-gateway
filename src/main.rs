@@ -48,7 +48,7 @@ enum Command {
     },
     /// 重新登录 W3 账号
     #[command(
-        after_help = "密码通过隐藏输入读取，不保存。直接回车使用浏览器登录，遇到 MFA 也转到浏览器。"
+        after_help = "密码通过隐藏输入读取，不保存。仅密码留空时打开浏览器。需要 MFA 的账号请留空。"
     )]
     Login {
         #[arg(long, help = "W3 账号；省略则交互输入")]

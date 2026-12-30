@@ -3,13 +3,8 @@ use crate::{
     error::{Error, Result, now, require, uid},
     storage,
 };
-use reqwest::{
-    Client, Url,
-    cookie::{CookieStore, Jar},
-    header::HeaderMap,
-};
+use reqwest::{Client, Url, header::HeaderMap};
 use serde_json::{Value, json};
-use std::sync::Arc;
 use std::{
     path::{Path, PathBuf},
     time::Duration,
@@ -19,59 +14,97 @@ use tokio::{sync::Mutex, time::Instant};
 const YELLOW: &str = "https://snapengine.cida.cce.prod-szv-y.dragon.tools.huawei.com";
 const GREEN: &str = "https://snapengine.cida.cce.prod-szv-g.dragon.tools.huawei.com";
 
-fn auth_error_body(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(&bytes[..bytes.len().min(65536)])
-        .chars()
-        .flat_map(|c| {
-            if c.is_control() {
-                c.escape_default().collect::<Vec<_>>()
-            } else {
-                vec![c]
-            }
-        })
-        .collect()
-}
-
-async fn read_auth_response(mut response: reqwest::Response, stage: &str) -> Result<Value> {
+// Authentication responses may echo credentials, including on non-JSON
+// errors. Diagnostics must be constructed from local values only.
+async fn read_auth_response(response: reqwest::Response, stage: &str) -> Result<Value> {
     let status = response.status().as_u16();
-    if !(200..300).contains(&status) {
-        let mut raw = Vec::new();
-        while raw.len() < 65536 {
-            match response.chunk().await {
-                Ok(Some(chunk)) => {
-                    raw.extend_from_slice(&chunk[..chunk.len().min(65536 - raw.len())])
-                }
-                _ => break,
-            }
-        }
+    if !response.status().is_success() {
         return Err(Error::new(
             status,
             "w3_login_error",
-            format!("W3 [{stage}] HTTP {status}: {}", auth_error_body(&raw)),
+            format!("W3 [{stage}] HTTP {status}"),
         ));
     }
     let raw = bounded(response, 2 * 1024 * 1024).await?;
-    serde_json::from_slice(&raw).map_err(|_| {
-        Error::upstream(format!(
-            "W3 [{stage}] Expected JSON: {}",
-            auth_error_body(&raw)
-        ))
-    })
+    serde_json::from_slice(&raw).map_err(|_| Error::upstream(format!("W3 [{stage}] Expected JSON")))
 }
 
 fn auth_business(payload: Value, stage: &str) -> Result<Value> {
-    catalog::business(payload.clone()).map_err(|e| {
+    catalog::business(payload).map_err(|e| {
         Error::new(
             e.status,
             "w3_login_error",
-            format!(
-                "W3 [{stage}] {}: {}",
-                e.message,
-                auth_error_body(payload.to_string().as_bytes())
-            ),
+            format!("W3 [{stage}] {}", e.message),
         )
     })
 }
+
+// Password SSO may return HTTP 200 with a failed business status. Check
+// every status before considering either a second factor or a session.
+fn validate_password_response(response: &Value, account: &str) -> Result<bool> {
+    const STATUS_FIELDS: &[&str] = &[
+        "success",
+        "statusCode",
+        "resultCode",
+        "retCode",
+        "returnCode",
+        "errorCode",
+        "errCode",
+        "code",
+    ];
+    let mut mfa = false;
+    let mut confirmed = false;
+    for part in std::iter::once(response).chain(response.get("data").filter(|v| v.is_object())) {
+        if !part.is_object()
+            || !part["error"].is_null()
+            || STATUS_FIELDS.iter().filter_map(|k| part.get(*k)).any(|v| {
+                !(v == true
+                    || matches!(v.as_u64(), Some(0 | 1 | 200))
+                    || v.as_str().is_some_and(|s| {
+                        matches!(
+                            s.trim().to_ascii_lowercase().as_str(),
+                            "0" | "200" | "true" | "success" | "ok"
+                        )
+                    }))
+            })
+        {
+            return Err(Error::new(
+                401,
+                "w3_login_error",
+                "W3 [password] 登录被拒绝",
+            ));
+        }
+        let info = &part["accountInfo"];
+        for field in ["userAccount", "account"] {
+            if let Some(value) = info.get(field).filter(|v| !v.is_null()) {
+                require(
+                    value
+                        .as_str()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(account)),
+                    "SSO returned different account",
+                )?;
+            }
+        }
+        match &info["bifactor"] {
+            Value::Null | Value::Bool(false) => (),
+            Value::Bool(true) => mfa = true,
+            v if v == 1 || v == "1" || v == "true" => mfa = true,
+            v if v == 0 || v == "0" || v == "false" => (),
+            _ => return Err(Error::upstream("W3 [password] 无法确认二次验证状态")),
+        }
+        confirmed |= [&part["csKey"], &info["csKey"]]
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()));
+    }
+    if mfa && confirmed {
+        return Err(Error::upstream("W3 [password] 登录状态冲突"));
+    }
+    if !mfa && !confirmed {
+        return Err(Error::upstream("W3 [password] 登录响应缺少成功标志"));
+    }
+    Ok(mfa)
+}
+
 const REFRESH_WINDOW: f64 = 300.;
 const REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
 
@@ -93,7 +126,6 @@ struct State {
 pub struct Backend {
     pub config: Value,
     pub client: Client,
-    jar: Arc<Jar>,
     w3: Value,
     path: PathBuf,
     state: Mutex<State>,
@@ -174,30 +206,10 @@ impl Backend {
                 "W3 endpoints must use HTTPS without credentials or query",
             )?;
         }
-        let timeout = config["timeout"].as_f64().unwrap_or(120.);
-        require(
-            timeout > 0. && timeout <= 1800.,
-            "timeout must be 1..1800 seconds",
-        )?;
-        let jar = Arc::new(Jar::default());
-        let mut b = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .cookie_provider(jar.clone())
-            .connect_timeout(Duration::from_secs(15))
-            .read_timeout(Duration::from_secs_f64(timeout));
-        if config["environment_proxy"] != true {
-            b = b.no_proxy();
-        }
-        if let Some(path) = config["ca_file"].as_str() {
-            let pem = std::fs::read(path)?;
-            b = b.add_root_certificate(
-                reqwest::Certificate::from_pem(&pem).map_err(|_| Error::bad("Invalid CA file"))?,
-            );
-        }
+        let client = Self::http_client(&config)?.cookie_store(true).build()?;
         Ok(Self {
             config,
-            client: b.build()?,
-            jar,
+            client,
             w3,
             path: dir.join("session.json"),
             state: Mutex::new(State {
@@ -211,6 +223,28 @@ impl Backend {
             }),
         })
     }
+    fn http_client(config: &Value) -> Result<reqwest::ClientBuilder> {
+        let timeout = config["timeout"].as_f64().unwrap_or(120.);
+        require(
+            timeout > 0. && timeout <= 1800.,
+            "timeout must be 1..1800 seconds",
+        )?;
+        let mut b = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs_f64(timeout));
+        if config["environment_proxy"] != true {
+            b = b.no_proxy();
+        }
+        if let Some(path) = config["ca_file"].as_str() {
+            let pem = std::fs::read(path)?;
+            b = b.add_root_certificate(
+                reqwest::Certificate::from_pem(&pem).map_err(|_| Error::bad("Invalid CA file"))?,
+            );
+        }
+        Ok(b)
+    }
+
     async fn json(&self, url: &str, body: Option<Value>, h: HeaderMap) -> Result<Value> {
         let mut r = if body.is_some() {
             self.client.post(url)
@@ -567,15 +601,18 @@ impl Backend {
     pub async fn login(&self, account: &str, password: &str) -> Result<()> {
         require(!account.trim().is_empty(), "Account is required")?;
         let account = account.trim();
-        if !password.is_empty()
-            && let Some(token) = self.password_login(account, password).await?
-        {
-            let session = self.token(
-                json!({"access_token": token, "expires_in": 259200}),
-                account,
-            )?;
-            return self.verify_and_save(session, account).await;
+        if password.is_empty() {
+            return self.browser_login(account).await;
         }
+        let token = self.password_login(account, password).await?;
+        let session = self.token(
+            json!({"access_token": token, "expires_in": 259200}),
+            account,
+        )?;
+        self.verify_and_save(session, account).await
+    }
+
+    async fn browser_login(&self, account: &str) -> Result<()> {
         let code = uid("");
         let mut callback = Url::parse(&format!(
             "{}/oauth/callback",
@@ -632,7 +669,8 @@ impl Backend {
     }
     async fn verify_and_save(&self, mut session: Value, account: &str) -> Result<()> {
         let detail = auth_business(
-            self.auth_json(
+            Self::auth_json(
+                &self.client,
                 "verify",
                 &format!(
                     "{}/auth/internal/getUserDetail",
@@ -690,13 +728,13 @@ impl Backend {
         Ok(())
     }
     async fn auth_json(
-        &self,
+        client: &Client,
         stage: &str,
         url: &str,
         body: Option<Value>,
         h: HeaderMap,
     ) -> Result<Value> {
-        let mut request = self.client.post(url).headers(h);
+        let mut request = client.post(url).headers(h);
         if let Some(body) = body {
             request = request.json(&body);
         }
@@ -710,45 +748,25 @@ impl Backend {
         })?;
         read_auth_response(response, stage).await
     }
-    async fn password_login(&self, account: &str, password: &str) -> Result<Option<String>> {
+    async fn password_login(&self, account: &str, password: &str) -> Result<String> {
         let login_url = endpoint(&self.w3, "login_url");
-        let response = self.client.post(&login_url)
+        // Keep each sign-in isolated from previous attempts and inference.
+        let client = Self::http_client(&self.config)?.build()?;
+        let response = client.post(&login_url)
             .json(&json!({"loginAccount":account,"uid":account,"password":password,"encryptedPasswordSwitch":"off"}))
             .send().await?;
-        // Capture all cookies returned by password SSO, including cookies whose
-        // Path/Domain would prevent the jar from attaching them to the API host.
         let mut cookies: std::collections::BTreeMap<String, String> = response
             .cookies()
             .map(|c| (c.name().to_string(), c.value().to_string()))
             .collect();
-        if let Some(header) = self.jar.cookies(&Url::parse(&login_url).unwrap())
-            && let Ok(value) = header.to_str()
-        {
-            for pair in value.split(';') {
-                if let Some((name, value)) = pair.trim().split_once('=') {
-                    cookies.insert(name.to_string(), value.to_string());
-                }
-            }
-        }
         let response = read_auth_response(response, "password").await?;
-        let info = response
-            .get("data")
-            .filter(|v| v.is_object())
-            .unwrap_or(&response);
-        if matches!(info["accountInfo"]["bifactor"].as_str(), Some("true" | "1"))
-            || info["accountInfo"]["bifactor"] == true
-            || info["accountInfo"]["bifactor"] == 1
-        {
-            return Ok(None);
+        if validate_password_response(&response, account)? {
+            return Err(Error::new(
+                401,
+                "mfa_required",
+                "此账号需要二次验证，当前版本不支持终端验证码。请重新登录，密码留空以使用浏览器。",
+            ));
         }
-        let response = auth_business(response, "password")?;
-        require(
-            response["accountInfo"]["userAccount"]
-                .as_str()
-                .or(response["accountInfo"]["account"].as_str())
-                .is_none_or(|s| s.eq_ignore_ascii_case(account)),
-            "SSO returned different account",
-        )?;
         require(!cookies.is_empty(), "W3 [password] SSO returned no cookies")?;
         let mut pairs = Vec::new();
         for name in ["hwssot", "hwssot3", "hwsso_login", "login_sid"] {
@@ -761,17 +779,17 @@ impl Backend {
                 .into_iter()
                 .map(|(name, value)| format!("{name}={value}")),
         );
-        let reply = self
-            .auth_json(
-                "cookie-token",
-                &format!(
-                    "{}/opsService/cookie/getToken",
-                    endpoint(&self.w3, "api_base")
-                ),
-                Some(json!({})),
-                headers(vec![("Cookie", pairs.join("; "))])?,
-            )
-            .await?;
+        let reply = Self::auth_json(
+            &client,
+            "cookie-token",
+            &format!(
+                "{}/opsService/cookie/getToken",
+                endpoint(&self.w3, "api_base")
+            ),
+            Some(json!({})),
+            headers(vec![("Cookie", pairs.join("; "))])?,
+        )
+        .await?;
         let token = auth_business(reply, "cookie-token")?;
         let token = token
             .as_str()
@@ -779,7 +797,7 @@ impl Backend {
             .ok_or_else(|| {
                 Error::upstream("W3 [cookie-token] Expected a non-empty token in data")
             })?;
-        Ok(Some(token.to_string()))
+        Ok(token.to_string())
     }
     pub async fn completion(
         &self,
@@ -1082,6 +1100,75 @@ mod authorization_tests {
         (backend, server)
     }
 
+    #[test]
+    fn password_rejects_incomplete_or_conflicting_status() {
+        for bad in [
+            json!({}),
+            json!({"success":true,"data":{"csKey":" "}}),
+            json!({"success":false,"accountInfo":{"bifactor":true}}),
+            json!({"code":200,"data":{"errCode":"denied","csKey":"fixture"}}),
+            json!({"accountInfo":{"bifactor":"unknown"},"csKey":"fixture"}),
+            json!({"accountInfo":{"bifactor":true},"data":{"csKey":"fixture"}}),
+            json!({"accountInfo":{"userAccount":"other"},"data":{"csKey":"fixture"}}),
+        ] {
+            assert!(validate_password_response(&bad, "user").is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_password_attempt_preserves_previous_session() {
+        let app = Router::new().route(
+            "/login",
+            post(|| async {
+                (
+                    [("set-cookie", "login_sid=fixture; Path=/")],
+                    Json(json!({"statusCode":200,"errorCode":401,"message":"fixture-secret"})),
+                )
+            }),
+        );
+        let (mut backend, server) = mock(app).await;
+        let dir = std::env::temp_dir().join(uid("gateway-login-failure-"));
+        backend.path = dir.join("session.json");
+        let previous = json!({"account":"previous","access_token":"previous-token"});
+        storage::save(&backend.path, &previous).unwrap();
+        backend.state.get_mut().session = Some(previous.clone());
+        let error = backend.login("user", "fixture-password").await.unwrap_err();
+        assert_eq!(error.status, 401);
+        assert!(!error.message.contains("fixture-secret"));
+        assert_eq!(storage::load(&backend.path).unwrap(), previous);
+        assert_eq!(backend.state.get_mut().session.as_ref(), Some(&previous));
+        std::fs::remove_dir_all(dir).unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn authentication_errors_never_echo_upstream_payloads() {
+        let app = Router::new()
+            .route(
+                "/login",
+                post(|| async { "unexpected HTML fixture-secret" }),
+            )
+            .route(
+                "/failure",
+                post(|| async { (StatusCode::UNAUTHORIZED, "fixture-secret") }),
+            );
+        let (backend, server) = mock(app).await;
+        for path in ["login", "failure"] {
+            let url = format!("{}/{path}", endpoint(&backend.w3, "api_base"));
+            let response = backend.client.post(url).send().await.unwrap();
+            let error = read_auth_response(response, "password").await.unwrap_err();
+            assert!(error.message.contains("[password]"));
+            assert!(!error.message.contains("fixture-secret"));
+        }
+        let error = auth_business(
+            json!({"success":false,"message":"fixture-secret"}),
+            "verify",
+        )
+        .unwrap_err();
+        assert!(!error.message.contains("fixture-secret"));
+        server.abort();
+    }
+
     #[tokio::test]
     async fn password_cookie_exchange_verifies_and_saves_session() {
         let app = Router::new()
@@ -1092,7 +1179,7 @@ mod authorization_tests {
                   ("set-cookie", "hwssot3=t3; Path=/sso"),
                   ("set-cookie", "hwssot=t; Path=/"),
                   ("set-cookie", "other_sso=extra; Path=/sso")]),
-                 Json(json!({"accountInfo":{"userAccount":"user"}})))
+                 Json(json!({"accountInfo":{"userAccount":"user","csKey":"fixture"}})))
             }))
             .route("/opsService/cookie/getToken", post(|h: HeaderMap, Json(body): Json<Value>| async move {
                 assert_eq!(h.get_all("cookie").iter().count(), 1);
@@ -1101,6 +1188,7 @@ mod authorization_tests {
                 Json(json!({"code":200,"data":"fixture-token"}))
             }))
             .route("/auth/internal/getUserDetail", post(|h: HeaderMap| async move {
+                assert!(!h.contains_key("cookie"));
                 assert_eq!(h["x-auth-token"], "fixture-token");
                 assert_eq!(h["x-agent-user-account"], "user");
                 Json(json!({"code":200,"data":{"userAccount":"user","departmentPath":"fixture-dept","region":"G"}}))
@@ -1123,14 +1211,39 @@ mod authorization_tests {
     }
 
     #[tokio::test]
-    async fn password_mfa_falls_back_and_exchange_errors_include_response() {
+    async fn password_timeout_does_not_start_browser_authorization() {
+        let app = Router::new().route(
+            "/login",
+            post(|| async { std::future::pending::<StatusCode>().await }),
+        );
+        let (mut backend, server) = mock(app).await;
+        backend.config["timeout"] = json!(0.2);
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            backend.login("user", "fixture-password"),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(error.code, "upstream_connection_error");
+        assert!(error.message.contains("timeout"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn password_mfa_stops_without_browser_and_exchange_errors_hide_response() {
         let app = Router::new()
             .route(
                 "/login",
-                post(|Json(body): Json<Value>| async move {
+                post(|h: HeaderMap, Json(body): Json<Value>| async move {
+                    assert!(!h.contains_key("cookie"));
                     (
                         [("set-cookie", "hwssot=fixture; Path=/")],
-                        Json(json!({"accountInfo":{"bifactor":body["loginAccount"] == "mfa"}})),
+                        Json(if body["loginAccount"] == "mfa" {
+                            json!({"accountInfo":{"bifactor":true}})
+                        } else {
+                            json!({"data":{"csKey":"fixture"}})
+                        }),
                     )
                 }),
             )
@@ -1143,21 +1256,27 @@ mod authorization_tests {
                     )
                 }),
             );
-        let (backend, server) = mock(app).await;
-        assert!(
-            backend
-                .password_login("mfa", "fixture-password")
-                .await
-                .unwrap()
-                .is_none()
-        );
-        let error = backend
-            .password_login("user", "fixture-password")
-            .await
-            .unwrap_err();
+        let (mut backend, server) = mock(app).await;
+        let dir = std::env::temp_dir().join(uid("gateway-mfa-"));
+        backend.path = dir.join("session.json");
+        let previous = json!({"account":"previous","access_token":"previous-token"});
+        storage::save(&backend.path, &previous).unwrap();
+        backend.state.get_mut().session = Some(previous.clone());
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            backend.login("mfa", "fixture-password"),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(error.code, "mfa_required");
+        assert_eq!(storage::load(&backend.path).unwrap(), previous);
+        assert_eq!(backend.state.get_mut().session.as_ref(), Some(&previous));
+        std::fs::remove_dir_all(dir).unwrap();
+        let error = backend.login("user", "fixture-password").await.unwrap_err();
         assert_eq!(error.status, 400);
         assert!(error.message.contains("W3 [cookie-token] HTTP 400"));
-        assert!(error.message.contains("SSO cookie rejected"));
+        assert!(!error.message.contains("SSO cookie rejected"));
         assert!(!error.message.contains("fixture-password"));
         server.abort();
     }
