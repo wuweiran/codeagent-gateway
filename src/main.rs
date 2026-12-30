@@ -106,7 +106,7 @@ async fn run(cli: Cli, base: PathBuf) -> Result<()> {
         }
         Command::Start { account } => {
             if let Err(e) = b.access().await {
-                if e.code == "login_required" || matches!(e.status, 401 | 403) {
+                if e.code == "login_required" || e.status == 401 {
                     login(&b, account.as_deref()).await?;
                 } else {
                     return Err(e);
@@ -138,10 +138,11 @@ async fn run(cli: Cli, base: PathBuf) -> Result<()> {
         (1024..=65535).contains(&port) && (1..=32).contains(&concurrent),
         "Invalid port or max_concurrent",
     )?;
-    let router = codeagent_gateway::server::router(b, concurrent as usize)?;
+    let router = codeagent_gateway::server::router(b.clone(), concurrent as usize)?;
     let listener =
         tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port as u16)).await?;
     console::print_banner(port as u16);
+    tokio::spawn(async move { b.maintain_session().await });
     axum::serve(listener, router)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;

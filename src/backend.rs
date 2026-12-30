@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use tokio::sync::Mutex;
+use tokio::{sync::Mutex, time::Instant};
 
 const YELLOW: &str = "https://snapengine.cida.cce.prod-szv-y.dragon.tools.huawei.com";
 const GREEN: &str = "https://snapengine.cida.cce.prod-szv-g.dragon.tools.huawei.com";
@@ -72,7 +72,17 @@ fn auth_business(payload: Value, stage: &str) -> Result<Value> {
         )
     })
 }
+const REFRESH_WINDOW: f64 = 300.;
+const REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
+
+struct RefreshAttempt {
+    at: Instant,
+    forced: bool,
+    result: Result<()>,
+}
+
 struct State {
+    last_refresh: Option<RefreshAttempt>,
     session: Option<Value>,
     region: Option<String>,
     rows: Vec<Value>,
@@ -192,6 +202,7 @@ impl Backend {
             path: dir.join("session.json"),
             state: Mutex::new(State {
                 session: None,
+                last_refresh: None,
                 region: None,
                 rows: vec![],
                 routes: json!({}),
@@ -251,46 +262,164 @@ impl Backend {
             json!({"account":account,"access_token":data["access_token"],"refresh_token":data["refresh_token"].as_str().unwrap_or(""),"expires":expires}),
         )
     }
-    async fn access_locked(&self, state: &mut State) -> Result<Value> {
-        let mut session = match &state.session {
-            Some(s) => s.clone(),
-            None => storage::load(&self.path)?,
-        };
-        if session["expires"].as_f64().unwrap_or(0.) <= now() + 300. {
-            let refresh = session["refresh_token"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    Error::new(401, "login_required", "Session expired; run login again")
-                })?;
-            let account = session["account"]
-                .as_str()
-                .ok_or_else(|| Error::bad("Invalid saved account"))?;
-            let payload = self
-                .json(
-                    &format!("{}/oauth/refreshToken", endpoint(&self.w3, "api_base")),
-                    Some(json!({})),
-                    headers(vec![
-                        ("x-refresh-token", refresh.into()),
-                        ("x-agent-user-account", account.into()),
-                    ])?,
+    async fn refresh_session(&self, session: &Value) -> Result<Value> {
+        let refresh = session["refresh_token"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                Error::new(
+                    401,
+                    "login_required",
+                    "Session cannot be refreshed; run login again",
                 )
-                .await?;
-            let mut updated = self.token(payload, account)?;
-            if updated["refresh_token"] == "" {
-                updated["refresh_token"] = refresh.into();
+            })?;
+        let account = session["account"]
+            .as_str()
+            .ok_or_else(|| Error::bad("Invalid saved account"))?;
+        let request = self
+            .json(
+                &format!("{}/oauth/refreshToken", endpoint(&self.w3, "api_base")),
+                Some(json!({})),
+                headers(vec![
+                    ("x-refresh-token", refresh.into()),
+                    ("x-agent-user-account", account.into()),
+                ])?,
+            )
+            .await;
+        let payload = match request {
+            Err(e) if matches!(e.status, 401 | 403) => {
+                return Err(Error::new(
+                    401,
+                    "login_required",
+                    "Session refresh rejected; run login again",
+                ));
             }
-            for k in ["department", "region"] {
-                if let Some(v) = session.get(k) {
-                    updated[k] = v.clone();
-                }
-            }
-            storage::save(&self.path, &updated)?;
-            session = updated;
+            result => result?,
+        };
+        let mut updated = self.token(payload, account)?;
+        if updated["expires"].as_f64().unwrap_or_default() <= now() {
+            return Err(Error::upstream("Refreshed session already expired"));
         }
-        state.session = Some(session.clone());
-        Ok(session)
+        if updated["refresh_token"] == "" {
+            updated["refresh_token"] = refresh.into();
+        }
+        for key in ["department", "region"] {
+            if let Some(v) = session.get(key) {
+                updated[key] = v.clone();
+            }
+        }
+        storage::save(&self.path, &updated)?;
+        Ok(updated)
     }
+
+    // Serialize refreshes with session updates. Share failures too, so a burst
+    // of requests cannot repeatedly call an unavailable auth service.
+    async fn refresh_locked(&self, state: &mut State, forced: bool) -> Result<()> {
+        let session = state
+            .session
+            .as_ref()
+            .expect("session loaded before refresh");
+        if let Some(last) = &state.last_refresh {
+            // An explicitly rejected refresh credential requires a new login.
+            if let Err(e) = &last.result
+                && e.code == "login_required"
+            {
+                return Err(e.clone());
+            }
+            let still_valid = session["expires"].as_f64().unwrap_or_default() > now();
+            let reuse_success = still_valid && (last.forced || !forced);
+            if last.at.elapsed() < REFRESH_COOLDOWN && (last.result.is_err() || reuse_success) {
+                return last.result.clone();
+            }
+        }
+        let result = tokio::time::timeout(Duration::from_secs(10), self.refresh_session(session))
+            .await
+            .unwrap_or_else(|_| {
+                Err(Error::new(
+                    504,
+                    "refresh_timeout",
+                    "Session refresh timed out",
+                ))
+            });
+        let result = result.map(|updated| {
+            state.session = Some(updated);
+        });
+        if let Err(e) = &result {
+            tracing::warn!(status=e.status, code=%e.code, "会话刷新失败，保留已保存的登录状态");
+        }
+        state.last_refresh = Some(RefreshAttempt {
+            at: Instant::now(),
+            forced,
+            result: result.clone(),
+        });
+        result
+    }
+
+    async fn access_locked(&self, state: &mut State) -> Result<Value> {
+        if state.session.is_none() {
+            state.session = Some(storage::load(&self.path)?);
+        }
+        let session = state.session.as_ref().unwrap();
+        let expires = session["expires"].as_f64().unwrap_or_default();
+        let refreshable = session["refresh_token"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty());
+        if !refreshable && expires <= now() {
+            return Err(Error::new(
+                401,
+                "login_required",
+                "Session expired; run login again",
+            ));
+        }
+        if refreshable
+            && expires <= now() + REFRESH_WINDOW
+            && let Err(e) = self.refresh_locked(state, false).await
+            && expires <= now()
+        {
+            return Err(e);
+        }
+        Ok(state.session.as_ref().unwrap().clone())
+    }
+
+    // Only replace the authentication header. Keep trace, session and request
+    // body intact, and never replay a request under another account.
+    async fn recover_401(&self, state: &mut State, sent: &mut HeaderMap) -> Result<bool> {
+        let session = state
+            .session
+            .as_ref()
+            .ok_or_else(|| Error::new(401, "login_required", "No active session"))?;
+        if session["account"].as_str() != sent["x-agent-user-account"].to_str().ok() {
+            return Ok(false);
+        }
+        let rejected = sent["x-auth-token"].to_str().ok();
+        if session["access_token"].as_str() == rejected
+            || session["expires"].as_f64().unwrap_or_default() <= now()
+        {
+            self.refresh_locked(state, true).await?;
+        }
+        let current = state.session.as_ref().unwrap()["access_token"]
+            .as_str()
+            .ok_or_else(|| Error::upstream("Invalid access token"))?;
+        if Some(current) == rejected {
+            return Ok(false);
+        }
+        sent.insert(
+            "x-auth-token",
+            current
+                .parse()
+                .map_err(|_| Error::upstream("Invalid access token"))?,
+        );
+        Ok(true)
+    }
+
+    pub async fn maintain_session(&self) {
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            // Use the same expiry and cooldown checks as an incoming request.
+            let _ = self.access().await;
+        }
+    }
+
     pub async fn access(&self) -> Result<Value> {
         self.access_locked(&mut *self.state.lock().await).await
     }
@@ -385,12 +514,17 @@ impl Backend {
         if !refresh && state.checked > now() - 300. {
             return Ok(state.rows.clone());
         }
-        let h = self.auth_headers(&mut state).await?;
+        let mut h = self.auth_headers(&mut state).await?;
         let identity = json!({"account":state.session.as_ref().unwrap()["account"],
             "api_base":self.w3["api_base"],"region":state.region,
             "promptcenter_base":self.w3["promptcenter_base"],"agent_id":self.w3["agent_id"]});
         let path = self.path.with_file_name("catalog-cache.json");
-        let result = self.agent_detail(&mut state, h).await;
+        let mut result = self.agent_detail(&mut state, h.clone()).await;
+        if result.as_ref().is_err_and(|e| e.status == 401)
+            && self.recover_401(&mut state, &mut h).await?
+        {
+            result = self.agent_detail(&mut state, h).await;
+        }
         let resolved = state.agent.as_ref().map(|(id, _)| id.as_str());
         let (rows, routes) = match result {
             Ok(payload) => {
@@ -544,8 +678,9 @@ impl Backend {
         if matches!(r, "yellow" | "green") {
             session["region"] = r.into();
         }
-        storage::save(&self.path, &session)?;
         let mut state = self.state.lock().await;
+        storage::save(&self.path, &session)?;
+        state.last_refresh = None;
         state.session = Some(session);
         state.region = None;
         state.agent = None;
@@ -757,6 +892,7 @@ impl Backend {
             h.insert("x-session-id", s.to_string().parse().unwrap());
         }
         let bytes = wire_body(body)?;
+        let mut recovered = false;
         for attempt in 0..3 {
             h.insert("x-snap-span-id", uid("")[..16].parse().unwrap());
             let response = self
@@ -776,6 +912,13 @@ impl Backend {
                 .get("need-switch-model")
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|s| matches!(s, "true" | "1"));
+            if status == 401 && attempt < 2 && !switch && !recovered {
+                let mut state = self.state.lock().await;
+                if self.recover_401(&mut state, &mut h).await? {
+                    recovered = true;
+                    continue;
+                }
+            }
             let retry_after = response
                 .headers()
                 .get("retry-after")
@@ -925,7 +1068,7 @@ mod authorization_tests {
     use super::*;
     use axum::{Json, Router, http::StatusCode, response::AppendHeaders, routing::post};
 
-    async fn mock(app: Router) -> (Backend, tokio::task::JoinHandle<()>) {
+    pub(super) async fn mock(app: Router) -> (Backend, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -1019,3 +1162,6 @@ mod authorization_tests {
         server.abort();
     }
 }
+
+#[cfg(test)]
+mod session_tests;
