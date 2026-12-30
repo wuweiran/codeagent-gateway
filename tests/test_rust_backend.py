@@ -1,6 +1,7 @@
 """Exercise Rust authentication refresh and catalog defaults against local TLS."""
 import json
 import os
+import subprocess
 import unittest
 import urllib.request
 import test_chat as fixtures
@@ -11,9 +12,10 @@ class RustBackendTests(unittest.TestCase):
     toml_config = True
     bare_executable = True  # Exercise no-argument startup, including Windows config location.
     start_expired = True
-    catalog_rows = [{'id': 'real', 'context': 100000, 'input': 90000, 'output': 10000,
-                     'modalities': {'input': ['text', 'image'], 'output': ['text']},
-                     'customConfig': {'enable_thinking': True}}]
+    agent_id = 'fixture&test'
+    catalog_rows = [{'model_alias': 'real', 'model_parameters': {
+        'context_window': 100000, 'input_length': 90000, 'max_tokens': 10000,
+        'supports_images': True, 'custom_config': {'enable_thinking': True}}}]
     setUpClass = classmethod(fixtures.ChatHTTPTests.setUpClass.__func__)
     tearDownClass = classmethod(fixtures.ChatHTTPTests.tearDownClass.__func__)
     setUp = fixtures.ChatHTTPTests.setUp
@@ -21,6 +23,7 @@ class RustBackendTests(unittest.TestCase):
 
     def test_refresh_catalog_and_request_defaults(self):
         from codeagent_gateway.w3 import load_session
+        self.assertEqual(self.discovery_calls, 0)
         self.assertEqual(len(self.refreshes), 1)
         session = load_session(self.root / 'session.json')
         self.assertEqual(session['access_token'], 'refreshed')
@@ -76,3 +79,73 @@ class RustBackendTests(unittest.TestCase):
             self.assertEqual(response.status, 200)
             response.read()
         self.assertEqual(self.up.body['messages'][0]['reasoning_content'], 'previous reasoning')
+
+
+@unittest.skipUnless(os.environ.get('CODEAGENT_GATEWAY_BIN'), 'Requires Rust executable')
+class AgentCatalogTests(unittest.TestCase):
+    catalog_rows = [
+        {'model_alias': 'real', 'model_name': 'Vision Flash', 'model_parameters': {
+            'supports_images': True, 'display_enabled': True, 'context_window': 100000,
+            'input_length': 80000, 'max_tokens': 20000, 'temperature': 0,
+            'custom_config': {'enable_thinking': False, 'model_param': json.dumps({
+                'temperature': 1, 'tool_stream': True, 'top_p': 0.95, 'messages': []})}}},
+        {'model_alias': 'auto', 'model_name': 'Auto Select', 'model_parameters': {
+            'custom_config': {'route_models': json.dumps([
+                {'model_id': 'judge', 'model_level': 'classifier'},
+                {'model_id': 'real', 'model_level': 'small'},
+                {'model_id': 'big', 'model_level': 'medium'},
+                {'model_id': 'big', 'model_level': 'large'}]),
+                'model_param': {'top_k': 11}, 'enable_thinking': True}}},
+        {'model_alias': 'plain', 'model_name': '  ', 'model_parameters': {}},
+        {'model_alias': 'hidden', 'model_parameters': {'display_enabled': False}},
+        {'model_alias': 'disabled', 'model_parameters': {'enabled': False}},
+    ]
+    setUpClass = classmethod(fixtures.ChatHTTPTests.setUpClass.__func__)
+    tearDownClass = classmethod(fixtures.ChatHTTPTests.tearDownClass.__func__)
+    setUp = fixtures.ChatHTTPTests.setUp
+    call = fixtures.ChatHTTPTests.call
+
+    def test_display_and_capabilities(self):
+        with self.client.open(self.base + '/codex/models') as response:
+            models = json.load(response)['models']
+        self.assertEqual(self.discovery_calls, 1)
+        self.assertEqual(self.catalog_path,
+            '/service/v1/agent-center/agents/detail?agent_id=fixture%26test&include_busy_idle_info=true')
+        self.assertEqual([(m['slug'], m['display_name']) for m in models],
+                         [('real', 'Vision Flash'), ('auto', 'Auto Select'), ('plain', 'plain')])
+        self.assertEqual(models[0]['input_modalities'], ['text', 'image'])
+        self.assertEqual(models[0]['auto_compact_token_limit'], 72000)
+        self.assertEqual(models[1]['input_modalities'], ['text'])
+        with self.client.open(self.base + '/v1/models') as response:
+            row = json.load(response)['data'][0]
+        self.assertEqual(row['display_name'], 'Vision Flash')
+        self.assertEqual(row['id'], 'real')
+        self.assertEqual(row['max_output_tokens'], 20000)
+        self.assertNotIn('modalities', row)
+        self.rust_log.seek(0)
+        output = self.rust_log.read()
+        self.assertIn('  real  [上下文:', output)
+        self.assertNotIn('Vision Flash', output)
+
+    def test_models_command_keeps_ids(self):
+        output = subprocess.check_output([
+            os.environ['CODEAGENT_GATEWAY_BIN'], '--config', str(self.root / 'gateway.json'), 'models'
+        ], timeout=10)
+        rows = json.loads(output)['data']
+        self.assertEqual([row['id'] for row in rows], ['real', 'auto', 'plain'])
+        self.assertNotIn('display_name', rows[0])
+
+    def test_routing_and_defaults(self):
+        for invalid in ('Vision Flash', 'disabled', 'hidden', 'judge', 'big'):
+            self.assertEqual(self.call(model=invalid)[0], 404)
+        self.assertEqual(self.call(top_p=0.3, enable_thinking=True, tool_stream=False)[0], 200)
+        self.assertEqual(self.up.body['model'], 'real')
+        self.assertEqual(self.up.body['temperature'], 1)
+        self.assertEqual(self.up.body['top_p'], 0.3)
+        self.assertFalse(self.up.body['enable_thinking'])
+        self.assertFalse(self.up.body['tool_stream'])
+        self.assertEqual(self.up.body['messages'][0]['content'], 'hi')
+        self.assertEqual(self.call(model='auto')[0], 200)
+        self.assertEqual(self.up.body['model'], 'big')
+        self.assertEqual(self.up.body['top_k'], 11)
+        self.assertTrue(self.up.body['enable_thinking'])

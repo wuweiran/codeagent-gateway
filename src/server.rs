@@ -63,7 +63,7 @@ async fn models(State(app): State<App>) -> Response {
                 m.as_object_mut().unwrap().remove("modalities");
                 m.as_object_mut().unwrap().remove("vision");
                 m["type"] = "model".into();
-                m["display_name"] = m["id"].clone();
+                m["display_name"] = crate::catalog::display_name(m).into();
                 m["created_at"] = "1970-01-01T00:00:00Z".into();
             }
             (StatusCode::OK,Json(json!({"object":"list","data":rows,"has_more":false,"first_id":rows.first().map(|v|&v["id"]),"last_id":rows.last().map(|v|&v["id"])}))).into_response()

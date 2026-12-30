@@ -169,13 +169,20 @@ class GatewayTests(unittest.TestCase):
         self.assertIn('# Autonomy and persistence', model['base_instructions'])
         self.assertFalse(model['use_responses_lite'])
         self.assertNotIn('context_window', model)
-        for declaration, expected in (
+        cases = (
                 ('{"input":["text","image"],"output":["text"]}', ['text', 'image']),
                 ({'input': ['text', 'image', 'image']}, ['text', 'image']),
                 ({'input': ['text'], 'output': ['image']}, ['text']),
-                ('invalid json', ['text']), (None, ['text'])):
+                ('invalid json', ['text']), (None, ['text']))
+        rust = os.environ.get('CODEAGENT_GATEWAY_BIN')
+        if rust:
+            cases = ((True, ['text', 'image']), (False, ['text']), ('true', ['text']), (None, ['text']))
+        for declaration, expected in cases:
             with self.subTest(modalities=declaration):
                 row = {'id': 'actual', 'modalities': declaration, 'vision': True}
+                if rust:
+                    row = {'model_alias': 'actual', 'model_parameters': {
+                        'supports_images': declaration}}
                 with patch.object(self.backend.w3, 'models', return_value={'data': [row]}):
                     _, raw = self.call('/v1/models')
                     public = json.loads(raw)['data'][0]
@@ -183,7 +190,8 @@ class GatewayTests(unittest.TestCase):
                     self.assertNotIn('vision', public)
                     _, raw = self.call('/codex/models')
                     self.assertEqual(json.loads(raw)['models'][0]['input_modalities'], expected)
-                    self.assertIn('modalities', self.backend.model_metadata['actual'])
+                    if not rust:
+                        self.assertIn('modalities', self.backend.model_metadata['actual'])
         status, _ = self.call('/v1/responses', {'model': 'missing', 'input': 'hi'})
         self.assertEqual(status, 404)
         self.assertFalse(self.upstream.calls)

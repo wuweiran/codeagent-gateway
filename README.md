@@ -84,7 +84,7 @@ cargo build --locked --release
 
 ### Codex
 
-`GET /codex/models` 提供 Codex 模型元数据，`input_modalities` 根据上游 `modalities.input` 声明生成，支持文本和图像；缺失或无效时按文本处理。`/v1/models` 不返回模态扩展字段。Codex 通过 `model_catalog_url` 直接读取网关提供的模型目录。
+`GET /codex/models` 提供 Codex 模型元数据，`input_modalities` 根据PromptCenter 的 `supports_images` 生成，支持文本和图像；缺失或无效时按文本处理。`/v1/models` 不返回模态扩展字段。Codex 通过 `model_catalog_url` 直接读取网关提供的模型目录。
 
 在 `%USERPROFILE%\.codex\config.toml` 中配置：
 
@@ -140,20 +140,34 @@ max_concurrent = 4
 | `GET /v1/models` | 模型 ID 及上下文、输入、输出上限 |
 | `GET /codex/models` | Codex 模型目录、基础指令和能力元数据 |
 
-上游原始字段 `context`、`input`、`output` 分别转换为 `context_window`、`max_input_tokens`、`max_output_tokens`，同时兼容转换后的字段别名。缺失的上限保持未知。Messages / Responses 未指定输出预算时，依次使用网关显式配置、目录报告的输出上限；Auto 入口与目标都报告上限时取较小值，均缺失时由上游决定。网关不自动裁剪历史；客户端也未必读取 `/v1/models` 的扩展字段。
+网关仅从 PromptCenter 获取模型目录。默认使用内置服务地址，从 `/v1/agent-center/agents/useragents` 查找 `agents[].alias.alias_en_us` 为 `CodeAgentCLI` 的 Agent，缓存 ID 五分钟，再查询 `/v1/agent-center/agents/detail`。网关读取 `gpts.models`，跳过明确禁用或隐藏的条目。
+
+如果未能自动发现 Agent，或同名 Agent 有多个，可在 `gateway.toml` 中指定当前账号的 Agent ID 以跳过列表查询。只有需要更换服务地址时才配置 `promptcenter_base`，请确保它是可信的公司内网 HTTPS 地址，网关会向该地址发送认证请求头。
+
+```toml
+[w3]
+agent_id = "<当前账号的 CodeAgentCLI Agent ID>"
+# promptcenter_base = "https://example.invalid/PromptCenterService"
+```
+
+客户端用 `model_alias` 选模。两个目录 API 的 `display_name` 优先使用 `model_name`，缺失时使用 ID。终端只显示模型 ID 和能力信息。网关将 `model_parameters` 下的 `context_window`、`input_length`、`max_tokens` 分别作为上下文、输入和输出上限。Auto 沿用静态路由，不调用分类器，也不单独查询隐藏子模型的参数。
+
+网关从 `custom_config.model_param` 读取 `temperature`、`top_p`、`top_k`、`tool_stream` 默认值，客户端显式设置优先。若 `custom_config.enable_thinking` 是布尔值，则强制使用该值，目标模型的显式设置优先于入口模型。
+
+缺失的上限保持未知。Messages / Responses 未指定输出预算时，依次使用网关显式配置、目录报告的输出上限；Auto 入口与目标都报告上限时取较小值，均缺失时由上游决定。网关不自动裁剪历史；客户端也未必读取 `/v1/models` 的扩展字段。
 
 推理请求按五分钟间隔触发目录刷新，模型列表查询主动刷新。临时网络故障或可重试 HTTP 错误时，可使用同账号、同环境、同区域且不超过一天的缓存；认证和权限错误直接报告。
 
 Codex 目录保留上游的 `context_window`，并按最大输入 token 数的 90%（向下取整）计算 `auto_compact_token_limit`。仅当该阈值早于 Codex 默认的上下文窗口 90% 时返回；相等或更晚则省略。上游只报告输入上限时也提供该阈值，未报告输入上限时不提供。
 
-模型路由优先使用实际目标模型的 `apiBaseUrl`，其次使用入口模型地址，最后使用区域默认地址。Auto 模型按 large → medium → small 选择有效目标，排除 classifier。生成参数按入口模型默认值 → 目标模型默认值 → 客户端请求合并。
+推理地址由服务区域决定。Auto 模型按 large → medium → small 选择有效目标，排除 classifier。生成参数按入口模型默认值 → 目标模型默认值 → 客户端请求合并。
 
 ### 思考控制
 
 - Chat Completions 保留客户端的 `reasoning_effort` 和思考设置，未指定时使用模型默认值。
 - Messages 的 `thinking` 控制开关，`output_config.effort` 转为 `reasoning_effort`；省略 `thinking` 时默认关闭。
 - Responses 的 `reasoning.effort` 转为 `reasoning_effort` 与思考开关；未指定时默认关闭。
-- **入口或实际目标模型的 `customConfig.enable_thinking` 为布尔 `true` 时，最终请求强制开启思考。** 此规则适用于三个接口，避免标题等辅助请求被仅支持思考模式的模型拒绝；不修改 effort 值或思考文本的显示策略。
+- 以上三个接口均遵循目录中显式指定的 `custom_config.enable_thinking` 布尔值。
 
 Codex 目录只发布上游明确提供的思考默认值和可映射选项。只有 `enable_thinking: true`、没有明确 effort 时，`supported_reasoning_levels` 可以为空；单个默认值不能证明模型支持完整的低、中、高档位。参数被上游接受也不保证每个模型执行相同的强度语义。
 

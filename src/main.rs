@@ -88,18 +88,19 @@ async fn run(cli: Cli, base: PathBuf) -> Result<()> {
     let config = loaded.value;
     let b = Arc::new(Backend::new(config.clone(), &loaded.state_dir)?);
     match &command {
-        Command::Login { account } => {
-            login(&b, account.as_deref()).await?;
+        Command::Login { .. } | Command::Models => {
+            if let Command::Login { account } = &command {
+                login(&b, account.as_deref()).await?;
+            }
+            let mut models = b.models(true).await?;
+            for model in &mut models {
+                if let Some(fields) = model.as_object_mut() {
+                    fields.remove("display_name");
+                }
+            }
             println!(
                 "{}",
-                serde_json::to_string_pretty(&json!({"data":b.models(true).await?}))?
-            );
-            return Ok(());
-        }
-        Command::Models => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({"data":b.models(true).await?}))?
+                serde_json::to_string_pretty(&json!({"data": models}))?
             );
             return Ok(());
         }

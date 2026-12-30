@@ -1,6 +1,6 @@
 use crate::{
     catalog,
-    error::{Error, Result, now, object, require, uid},
+    error::{Error, Result, now, require, uid},
     storage,
 };
 use reqwest::{
@@ -78,6 +78,7 @@ struct State {
     rows: Vec<Value>,
     routes: Value,
     checked: f64,
+    agent: Option<(String, f64)>,
 }
 pub struct Backend {
     pub config: Value,
@@ -114,6 +115,8 @@ impl Backend {
             "Only CodeAgent is supported",
         )?;
         let mut w3 = json!({"login_url":"https://login.huawei.com/login1/rest/hwidcenter/login","auth_base":"https://ssoproxysvr.cd-cloud-ssoproxysvr.szv.dragon.tools.huawei.com/ssoproxysvr","api_base":"https://codeagentcli.rnd.huawei.com/codeAgentPro","client_id":"com.huawei.devmind.codebot.apibot","scope":"1000","scope_resource":"devuc","client_version":"1.2615.01","department":""});
+        w3["promptcenter_base"] =
+            "https://promptcenter.aims.cce.prod.dragon.tools.huawei.com/PromptCenterService".into();
         if let Some(o) = config["w3"].as_object() {
             w3.as_object_mut().unwrap().extend(o.clone());
         }
@@ -134,7 +137,19 @@ impl Backend {
             w3["inference_base"] = host(&region).into();
         }
         w3["region"] = region.into();
-        for key in ["api_base", "auth_base", "login_url", "inference_base"] {
+        if let Some(id) = w3.get("agent_id") {
+            require(
+                id.as_str().is_some_and(|s| !s.trim().is_empty()),
+                "w3.agent_id must be a non-empty string",
+            )?;
+        }
+        for key in [
+            "api_base",
+            "auth_base",
+            "login_url",
+            "inference_base",
+            "promptcenter_base",
+        ] {
             if key == "inference_base" && w3[key].is_null() {
                 continue;
             }
@@ -181,6 +196,7 @@ impl Backend {
                 rows: vec![],
                 routes: json!({}),
                 checked: 0.,
+                agent: None,
             }),
         })
     }
@@ -333,44 +349,77 @@ impl Backend {
             ("X-Language", "en-us".into()),
         ])
     }
+    async fn agent_detail(&self, state: &mut State, headers: HeaderMap) -> Result<Value> {
+        let base = format!(
+            "{}/v1/agent-center/agents",
+            endpoint(&self.w3, "promptcenter_base")
+        );
+        let id = if let Some(id) = self.w3["agent_id"].as_str() {
+            id.trim().to_owned()
+        } else if let Some((id, expires)) = &state.agent
+            && now() < *expires
+        {
+            id.clone()
+        } else {
+            let mut url = Url::parse(&format!("{base}/useragents"))
+                .map_err(|_| Error::bad("Invalid PromptCenter URL"))?;
+            url.query_pairs_mut()
+                .append_pair("show_plugin", "true")
+                .append_pair("is_primary_agent", "true")
+                .append_pair("supported_client", "CodeAgentCLI");
+            let list = self.json(url.as_str(), None, headers.clone()).await?;
+            let id = catalog::agent_id(list)
+                .map_err(|e| Error::new(502, "agent_discovery_error", e.message))?;
+            state.agent = Some((id.clone(), now() + 300.));
+            id
+        };
+        let mut url = Url::parse(&format!("{base}/detail"))
+            .map_err(|_| Error::bad("Invalid PromptCenter URL"))?;
+        url.query_pairs_mut()
+            .append_pair("agent_id", &id)
+            .append_pair("include_busy_idle_info", "true");
+        self.json(url.as_str(), None, headers).await
+    }
     pub async fn models(&self, refresh: bool) -> Result<Vec<Value>> {
         let mut state = self.state.lock().await;
         if !refresh && state.checked > now() - 300. {
             return Ok(state.rows.clone());
         }
         let h = self.auth_headers(&mut state).await?;
-        let identity = json!({"account":state.session.as_ref().unwrap()["account"],"api_base":self.w3["api_base"],"region":state.region});
+        let identity = json!({"account":state.session.as_ref().unwrap()["account"],
+            "api_base":self.w3["api_base"],"region":state.region,
+            "promptcenter_base":self.w3["promptcenter_base"],"agent_id":self.w3["agent_id"]});
         let path = self.path.with_file_name("catalog-cache.json");
-        let result = self
-            .json(
-                &format!(
-                    "{}/chat/modles?checkUserPermission=TRUE",
-                    endpoint(&self.w3, "api_base")
-                ),
-                None,
-                h,
-            )
-            .await
-            .and_then(catalog::parse);
+        let result = self.agent_detail(&mut state, h).await;
+        let resolved = state.agent.as_ref().map(|(id, _)| id.as_str());
         let (rows, routes) = match result {
-            Ok((rows, routes)) => {
-                if storage::save(&path,&json!({"identity":identity,"saved_at":now(),"result":{"data":rows},"routes":routes})).is_err(){tracing::warn!("无法保存模型目录缓存");}
+            Ok(payload) => {
+                let (rows, routes) = catalog::parse_agent(payload)?;
+                let cache = json!({"identity":identity,"saved_at":now(),"resolved_agent":resolved,
+                    "models":rows,"routes":routes});
+                if storage::save(&path, &cache).is_err() {
+                    tracing::warn!("无法保存模型目录缓存");
+                }
                 (rows, routes)
             }
-            Err(e) if [429, 500, 502, 503, 504].contains(&e.status) => {
+            Err(e)
+                if e.code != "agent_discovery_error"
+                    && [429, 500, 502, 503, 504].contains(&e.status) =>
+            {
                 let cache = storage::load(&path)
                     .ok()
                     .filter(|c| {
                         c["identity"] == identity
+                            && resolved.is_none_or(|id| c["resolved_agent"] == id)
                             && now() - c["saved_at"].as_f64().unwrap_or(0.) >= 0.
                             && now() - c["saved_at"].as_f64().unwrap_or(0.) <= 86400.
-                            && c["result"]["data"].is_array()
+                            && c["models"].is_array()
                             && c["routes"].is_object()
                     })
                     .ok_or(e)?;
                 tracing::warn!("模型目录暂不可用，使用本地缓存");
                 (
-                    cache["result"]["data"].as_array().unwrap().clone(),
+                    cache["models"].as_array().unwrap().clone(),
                     cache["routes"].clone(),
                 )
             }
@@ -499,6 +548,10 @@ impl Backend {
         let mut state = self.state.lock().await;
         state.session = Some(session);
         state.region = None;
+        state.agent = None;
+        state.checked = 0.;
+        state.rows.clear();
+        state.routes = json!({});
         Ok(())
     }
     async fn auth_json(
@@ -610,74 +663,23 @@ impl Backend {
             .unwrap_or(&requested)
             .to_string();
         require(
-            self.config["models"].get(&requested).is_some()
-                || state.rows.iter().any(|m| m["id"] == entry),
+            state.rows.iter().any(|m| m["id"] == entry),
             format!("Unknown model {requested:?}; refresh /v1/models"),
         )
         .map_err(|e| Error::new(404, "model_not_found", e.message))?;
-        let row = &state.routes[&entry];
-        let custom = object(&row["customConfig"]);
-        let route_value = row.get("route_models").or(custom.get("route_models"));
-        let entries: Value = route_value
-            .map(|v| {
-                if let Some(s) = v.as_str() {
-                    serde_json::from_str(s).unwrap_or(Value::Null)
-                } else {
-                    v.clone()
-                }
-            })
-            .unwrap_or(json!([]));
-        let target = if row["isAutoRoute"] == true && row["autoRouteTo"].as_str().is_some() {
-            row["autoRouteTo"].as_str().unwrap().to_string()
-        } else if let Some(routes) = entries.as_array().filter(|a| !a.is_empty()) {
-            let candidates: Vec<_> = routes
-                .iter()
-                .filter_map(|r| {
-                    let level = r["model_level"]
-                        .as_str()
-                        .or(r["modelLevel"].as_str())
-                        .unwrap_or("");
-                    let id = r["model_id"].as_str().or(r["modelId"].as_str())?;
-                    if level == "classifier" || id.is_empty() {
-                        None
-                    } else {
-                        Some((level, id))
-                    }
-                })
-                .collect();
-            ["large", "medium", "small"]
-                .iter()
-                .find_map(|l| {
-                    candidates
-                        .iter()
-                        .find(|(level, _)| level == l)
-                        .map(|(_, id)| *id)
-                })
-                .or(candidates.first().map(|(_, id)| *id))
-                .ok_or_else(|| Error::upstream("Auto model has no target"))?
-                .to_string()
-        } else {
-            require(
-                entries.is_array() && row["isAutoRoute"] != true,
-                "Invalid Auto model routing",
-            )?;
-            entry.clone()
-        };
+        let target = catalog::route_target(&entry, &state.routes[&entry]["route_models"])?;
         let mut defaults = json!({});
-        let mut forced = false;
+        let mut forced_thinking = None;
         for id in [&entry, &target] {
-            let row = &state.routes[id];
-            defaults
-                .as_object_mut()
-                .unwrap()
-                .extend(object(&row["modelParam"]).as_object().unwrap().clone());
-            let custom = object(&row["customConfig"]);
-            if custom["enable_thinking"].is_boolean() {
-                defaults["enable_thinking"] = custom["enable_thinking"].clone();
+            let route = &state.routes[id];
+            if let Some(params) = route["model_param"].as_object() {
+                defaults.as_object_mut().unwrap().extend(params.clone());
             }
-            forced |= custom["enable_thinking"] == true;
-            if custom["reasoning_effort"].is_string() && defaults["reasoning_effort"].is_null() {
-                defaults["reasoning_effort"] = custom["reasoning_effort"].clone();
+            if let Some(enabled) = route["enable_thinking"].as_bool() {
+                forced_thinking = Some(enabled);
+            }
+            if route["reasoning_effort"].is_string() && defaults["reasoning_effort"].is_null() {
+                defaults["reasoning_effort"] = route["reasoning_effort"].clone();
             }
         }
         if body["max_tokens"].is_null() && body["max_completion_tokens"].is_null() {
@@ -700,41 +702,12 @@ impl Backend {
         if protocol != "chat" && body.get("enable_thinking").is_none() {
             body["enable_thinking"] = false.into();
         }
-        for key in [
-            "model",
-            "messages",
-            "stream",
-            "stream_options",
-            "tools",
-            "tool_choice",
-            "parallel_tool_calls",
-            "functions",
-            "function_call",
-            "store",
-            "user",
-            "metadata",
-            "n",
-        ] {
-            defaults.as_object_mut().unwrap().remove(key);
-        }
         let thinking = [
             "enable_thinking",
             "thinking",
             "chat_template_kwargs",
             "reasoning",
         ];
-        if thinking.iter().any(|k| body.get(k).is_some()) {
-            for k in thinking {
-                defaults.as_object_mut().unwrap().remove(k);
-            }
-        }
-        if !body["max_tokens"].is_null() || !body["max_completion_tokens"].is_null() {
-            defaults.as_object_mut().unwrap().remove("max_tokens");
-            defaults
-                .as_object_mut()
-                .unwrap()
-                .remove("max_completion_tokens");
-        }
         defaults
             .as_object_mut()
             .unwrap()
@@ -746,8 +719,8 @@ impl Backend {
         {
             body["enable_thinking"] = (!matches!(e, "" | "none" | "off" | "无")).into();
         }
-        if forced {
-            body["enable_thinking"] = true.into();
+        if let Some(enabled) = forced_thinking {
+            body["enable_thinking"] = enabled.into();
         }
         if body["stream"] == true
             && body["tools"].as_array().is_some_and(|a| !a.is_empty())
@@ -755,38 +728,7 @@ impl Backend {
         {
             body["tool_stream"] = true.into();
         }
-        let base = state.routes[&target]["apiBaseUrl"]
-            .as_str()
-            .or(state.routes[&entry]["apiBaseUrl"].as_str())
-            .map(str::to_owned);
-        let url = if let Some(base) = base {
-            let u = Url::parse(&base).map_err(|_| Error::bad("Invalid apiBaseUrl"))?;
-            let trusted = [
-                YELLOW.to_string(),
-                GREEN.to_string(),
-                endpoint(&self.w3, "api_base"),
-                endpoint(&self.w3, "inference_base"),
-            ];
-            require(
-                u.scheme() == "https"
-                    && u.port_or_known_default() == Some(443)
-                    && u.username().is_empty()
-                    && u.password().is_none()
-                    && u.query().is_none()
-                    && u.fragment().is_none()
-                    && trusted
-                        .iter()
-                        .any(|h| Url::parse(h).is_ok_and(|h| h.host_str() == u.host_str())),
-                "Catalog apiBaseUrl is not trusted",
-            )?;
-            if base.trim_end_matches('/').ends_with("/chat/completions") {
-                base
-            } else {
-                format!("{}/chat/completions", base.trim_end_matches('/'))
-            }
-        } else {
-            format!("{}/api/v2/chat/completions", self.region(&mut state).await?)
-        };
+        let url = format!("{}/api/v2/chat/completions", self.region(&mut state).await?);
         let mut h = self.auth_headers(&mut state).await?;
         drop(state);
         let title = body["messages"].as_array().is_some_and(|a| {

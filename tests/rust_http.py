@@ -19,9 +19,10 @@ def setup(cls, handler, chat=False):
     cls.temp = tempfile.TemporaryDirectory()
     root = Path(cls.temp.name)
     cls.client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    rows = getattr(cls, 'catalog_rows', [{'id': 'real' if chat else 'actual'}])
+    rows = getattr(cls, 'catalog_rows', [{'model_alias': 'real' if chat else 'actual', 'model_parameters': {}}])
     cls.root = root
     cls.refreshes = []
+    cls.discovery_calls = 0
     cls.backend = types.SimpleNamespace(
         w3=types.SimpleNamespace(models=lambda: {'data': rows}), model_metadata={},
         transport=types.SimpleNamespace(cookies=types.SimpleNamespace(clear=lambda: None)))
@@ -39,9 +40,20 @@ def setup(cls, handler, chat=False):
                 return
             return super().do_POST()
         def do_GET(self):
-            values = cls.backend.w3.models()['data']
-            cls.backend.model_metadata = {v['id']: v for v in values}
-            data = json.dumps({'data': [dict(v, modelId=v['id']) for v in values]}).encode()
+            if self.path == ('/service/v1/agent-center/agents/useragents?show_plugin=true'
+                             '&is_primary_agent=true&supported_client=CodeAgentCLI'):
+                cls.discovery_calls += 1
+                payload = {'total': 2, 'agents': [
+                    {'alias': {'alias_en_us': 'Other'}, 'agent_id': 'unused'},
+                    {'alias': {'alias_en_us': 'CodeAgentCLI'}, 'alias_en_us': None,
+                     'agent_id': 'fixture&test'}]}
+            elif self.path == '/service/v1/agent-center/agents/detail?agent_id=fixture%26test&include_busy_idle_info=true':
+                cls.catalog_path = self.path
+                payload = {'gpts': {'models': cls.backend.w3.models()['data']}}
+            else:
+                self.send_error(404)
+                return
+            data = json.dumps(payload).encode()
             self.send_response(200)
             self.send_header('Content-Type', 'application/json')
             self.send_header('Content-Length', str(len(data)))
@@ -65,6 +77,9 @@ def setup(cls, handler, chat=False):
     base = f'https://127.0.0.1:{upstream.server_port}'
     config = {'region': 'yellow', 'port': port, 'ca_file': str((fixtures / 'localhost-cert.pem').resolve()),
               'w3': {'api_base': base, 'auth_base': base, 'inference_base': base}}
+    config['w3']['promptcenter_base'] = base + '/service'
+    if getattr(cls, 'agent_id', None):
+        config['w3']['agent_id'] = cls.agent_id
     if not chat:
         config['models'] = {'public': 'actual'}
     config_path = root / ('gateway.toml' if getattr(cls, 'toml_config', False) else 'gateway.json')
