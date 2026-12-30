@@ -4,6 +4,7 @@ pub mod config;
 pub mod console;
 pub mod context;
 pub mod error;
+pub mod mfa;
 pub mod output;
 pub mod protocol;
 pub mod server;

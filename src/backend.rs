@@ -1,7 +1,7 @@
 use crate::{
     catalog,
     error::{Error, Result, now, require, uid},
-    storage,
+    mfa, storage,
 };
 use reqwest::{Client, Url, header::HeaderMap};
 use serde_json::{Value, json};
@@ -41,7 +41,7 @@ fn auth_business(payload: Value, stage: &str) -> Result<Value> {
 
 // Password SSO may return HTTP 200 with a failed business status. Check
 // every status before considering either a second factor or a session.
-fn validate_password_response(response: &Value, account: &str) -> Result<bool> {
+fn validate_password_response(response: &Value, account: &str) -> Result<mfa::PasswordOutcome> {
     const STATUS_FIELDS: &[&str] = &[
         "success",
         "statusCode",
@@ -52,7 +52,8 @@ fn validate_password_response(response: &Value, account: &str) -> Result<bool> {
         "errCode",
         "code",
     ];
-    let mut mfa = false;
+    let mut requires_mfa = false;
+    let mut has_mfa_marker = false;
     let mut confirmed = false;
     for part in std::iter::once(response).chain(response.get("data").filter(|v| v.is_object())) {
         if !part.is_object()
@@ -87,22 +88,31 @@ fn validate_password_response(response: &Value, account: &str) -> Result<bool> {
         }
         match &info["bifactor"] {
             Value::Null | Value::Bool(false) => (),
-            Value::Bool(true) => mfa = true,
-            v if v == 1 || v == "1" || v == "true" => mfa = true,
+            Value::Bool(true) => requires_mfa = true,
+            v if v == 1 || v == "1" || v == "true" => requires_mfa = true,
             v if v == 0 || v == "0" || v == "false" => (),
             _ => return Err(Error::upstream("W3 [password] 无法确认二次验证状态")),
         }
+        has_mfa_marker |= [&info["mfaKey"], &part["mfaKey"]]
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()));
         confirmed |= [&part["csKey"], &info["csKey"]]
             .iter()
             .any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()));
     }
-    if mfa && confirmed {
-        return Err(Error::upstream("W3 [password] 登录状态冲突"));
+    if requires_mfa {
+        if !has_mfa_marker {
+            return Err(Error::upstream("W3 [password] MFA 缺少标识"));
+        }
+        if confirmed {
+            return Err(Error::upstream("W3 [password] 登录状态冲突"));
+        }
+        return Ok(mfa::PasswordOutcome::MfaRequired);
     }
-    if !mfa && !confirmed {
+    if !confirmed {
         return Err(Error::upstream("W3 [password] 登录响应缺少成功标志"));
     }
-    Ok(mfa)
+    Ok(mfa::PasswordOutcome::Success)
 }
 
 const REFRESH_WINDOW: f64 = 300.;
@@ -760,7 +770,7 @@ impl Backend {
             .map(|c| (c.name().to_string(), c.value().to_string()))
             .collect();
         let response = read_auth_response(response, "password").await?;
-        if validate_password_response(&response, account)? {
+        if let mfa::PasswordOutcome::MfaRequired = validate_password_response(&response, account)? {
             return Err(Error::new(
                 401,
                 "mfa_required",
@@ -1109,10 +1119,27 @@ mod authorization_tests {
             json!({"code":200,"data":{"errCode":"denied","csKey":"fixture"}}),
             json!({"accountInfo":{"bifactor":"unknown"},"csKey":"fixture"}),
             json!({"accountInfo":{"bifactor":true},"data":{"csKey":"fixture"}}),
+            json!({"accountInfo":{"bifactor":true}}),
+            json!({"accountInfo":{"bifactor":true,"mfaKey":"  "}}),
+            json!({"accountInfo":{"bifactor":true,"mfaKey":"fixture","csKey":"fixture"}}),
             json!({"accountInfo":{"userAccount":"other"},"data":{"csKey":"fixture"}}),
         ] {
             assert!(validate_password_response(&bad, "user").is_err());
         }
+    }
+
+    #[test]
+    fn password_response_distinguishes_mfa_from_success() {
+        let pending = json!({"accountInfo":{"bifactor":true,"mfaKey":"fixture"}});
+        assert!(matches!(
+            validate_password_response(&pending, "user"),
+            Ok(mfa::PasswordOutcome::MfaRequired)
+        ));
+        let complete = json!({"data":{"csKey":"fixture"}});
+        assert!(matches!(
+            validate_password_response(&complete, "user"),
+            Ok(mfa::PasswordOutcome::Success)
+        ));
     }
 
     #[tokio::test]
@@ -1231,31 +1258,18 @@ mod authorization_tests {
     }
 
     #[tokio::test]
-    async fn password_mfa_stops_without_browser_and_exchange_errors_hide_response() {
-        let app = Router::new()
-            .route(
-                "/login",
-                post(|h: HeaderMap, Json(body): Json<Value>| async move {
-                    assert!(!h.contains_key("cookie"));
-                    (
-                        [("set-cookie", "hwssot=fixture; Path=/")],
-                        Json(if body["loginAccount"] == "mfa" {
-                            json!({"accountInfo":{"bifactor":true}})
-                        } else {
-                            json!({"data":{"csKey":"fixture"}})
-                        }),
-                    )
-                }),
-            )
-            .route(
-                "/opsService/cookie/getToken",
-                post(|| async {
-                    (
-                        StatusCode::BAD_REQUEST,
-                        Json(json!({"message":"SSO cookie rejected"})),
-                    )
-                }),
-            );
+    async fn password_mfa_stops_before_exchange_and_preserves_session() {
+        let app = Router::new().route(
+            "/login",
+            post(|h: HeaderMap, Json(body): Json<Value>| async move {
+                assert!(!h.contains_key("cookie"));
+                assert_eq!(body["loginAccount"], "mfa");
+                (
+                    [("set-cookie", "hwssot=stale; Path=/")],
+                    Json(json!({"accountInfo":{"bifactor":true,"mfaKey":"fixture-mfa"}})),
+                )
+            }),
+        );
         let (mut backend, server) = mock(app).await;
         let dir = std::env::temp_dir().join(uid("gateway-mfa-"));
         backend.path = dir.join("session.json");
@@ -1270,9 +1284,36 @@ mod authorization_tests {
         .unwrap()
         .unwrap_err();
         assert_eq!(error.code, "mfa_required");
+        assert!(!error.message.contains("fixture-mfa"));
+        assert!(!error.message.contains("fixture-password"));
         assert_eq!(storage::load(&backend.path).unwrap(), previous);
         assert_eq!(backend.state.get_mut().session.as_ref(), Some(&previous));
         std::fs::remove_dir_all(dir).unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn password_exchange_errors_hide_response() {
+        let app = Router::new()
+            .route(
+                "/login",
+                post(|| async {
+                    (
+                        [("set-cookie", "hwssot=fixture; Path=/")],
+                        Json(json!({"data":{"csKey":"fixture"}})),
+                    )
+                }),
+            )
+            .route(
+                "/opsService/cookie/getToken",
+                post(|| async {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"message":"SSO cookie rejected"})),
+                    )
+                }),
+            );
+        let (backend, server) = mock(app).await;
         let error = backend.login("user", "fixture-password").await.unwrap_err();
         assert_eq!(error.status, 400);
         assert!(error.message.contains("W3 [cookie-token] HTTP 400"));

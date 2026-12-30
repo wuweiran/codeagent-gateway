@@ -56,9 +56,9 @@ cargo build --locked --release
 .\codeagent-gateway.exe start --port 9000 --max-concurrent 4
 ```
 
-### 离线测试终端 MFA 交互
+### 终端 MFA 交互
 
-在源码目录运行 `cargo run --locked --example mfa_terminal`。仅使用示例显示的测试码，不要输入真实验证码。输入以星号显示，按退格修改，输入 6 位数字后按回车提交一次。Esc 或 Ctrl+C 取消，5 分钟后超时。该示例不会联网、登录账号或修改会话，也不随网关发行。
+当前终端交互仅供离线测试。在源码目录运行 `cargo run --locked --example mfa_terminal`。仅使用示例显示的测试码，不要输入真实验证码。输入以星号显示，按退格修改，输入 6 位数字后按回车提交一次。Esc 或 Ctrl+C 取消，5 分钟后超时。该示例不会联网、登录账号或修改会话，也不随网关发行。
 
 ## 客户端配置
 
